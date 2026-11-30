@@ -1249,12 +1249,17 @@ class AutoModeler:
             classes = self.last_result["label_classes"]
             label = classes[int(pred_raw)] if int(pred_raw) < len(classes) else str(pred_raw)
             confidence = None
+            probabilities: dict[str, float] = {}
             if hasattr(self.best_pipeline, "predict_proba"):
                 probs = self.best_pipeline.predict_proba(row_df)[0]
                 confidence = round(float(np.max(probs)), 4)
-            return {"prediction": label, "confidence": confidence}
+                probabilities = {
+                    classes[i] if i < len(classes) else str(i): round(float(p), 4)
+                    for i, p in enumerate(probs)
+                }
+            return {"prediction": label, "confidence": confidence, "probabilities": probabilities}
 
-        return {"prediction": round(float(pred_raw), 4), "confidence": None}
+        return {"prediction": round(float(pred_raw), 4), "confidence": None, "probabilities": {}}
 
     def predict_batch(self, df_new: pd.DataFrame) -> pd.DataFrame:
         """Score an entire DataFrame using the trained pipeline."""

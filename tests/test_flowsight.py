@@ -119,6 +119,7 @@ class TestAutoModeler(unittest.TestCase):
         single = engine.modeler.predict_single(sample_row)
         self.assertIn(single["prediction"], res["label_classes"])
         self.assertIsNotNone(single["confidence"])
+        self.assertEqual(set(single["probabilities"].keys()), set(res["label_classes"]))
 
         scored = engine.modeler.predict_batch(df.drop(columns=["churned"]).head(15))
         self.assertEqual(len(scored), 15)
