@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 from typing import Any
+import zipfile
 
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
@@ -962,9 +963,112 @@ class PrivacyEnhancer:
 class DataTransfer:
     """Handles CSV, Excel, JSON, Parquet, SQLAlchemy, and encrypted (.enc) I/O."""
 
+    SUPPORTED_EXTS = (".csv", ".xlsx", ".xls", ".json", ".parquet")
+
     def __init__(self, security: SecurityManager | None = None) -> None:
         """Initialize DataTransfer with an optional SecurityManager."""
         self.security = security or SecurityManager()
+
+    @classmethod
+    def _is_supported_entry(cls, path_name: str) -> bool:
+        """Return True if path_name is a non-hidden supported data file."""
+        norm = path_name.replace("\\", "/")
+        base = norm.rsplit("/", 1)[-1]
+        if "/__MACOSX/" in f"/{norm}" or base.startswith((".", "~$")):
+            return False
+        lower = base.lower()
+        if lower.endswith(".enc"):
+            lower = lower[:-4]
+        return lower.endswith(cls.SUPPORTED_EXTS)
+
+    def _safe_load_entry(
+        self, raw_bytes: bytes, entry_path: str, archive_name: str, passphrase: str | None, key: bytes | None
+    ) -> dict[str, Any]:
+        """Load one extracted file safely, capturing errors without aborting the batch."""
+        norm = entry_path.replace("\\", "/")
+        folder, fname = (norm.rsplit("/", 1) if "/" in norm else ("", norm))
+        ext = os.path.splitext(fname[:-4] if fname.lower().endswith(".enc") else fname)[1].lower().lstrip(".")
+        try:
+            df = self.load(io.BytesIO(raw_bytes), filename=fname, passphrase=passphrase, key=key)
+            return {"name": fname, "folder": folder or "(root)", "archive": archive_name, "format": ext, "df": df, "error": None}
+        except Exception as exc:
+            return {"name": fname, "folder": folder or "(root)", "archive": archive_name, "format": ext, "df": None, "error": str(exc)}
+
+    def load_zip(
+        self,
+        source: str | os.PathLike[str] | Any,
+        archive_name: str | None = None,
+        passphrase: str | None = None,
+        key: bytes | None = None,
+        _depth: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Recursively extract and load CSV/Excel/JSON/Parquet files from a ZIP in-memory."""
+        raw_bytes, resolved = self._read_source_bytes(source, archive_name)
+        entries: list[dict[str, Any]] = []
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                inner = info.filename
+                if inner.lower().endswith(".zip") and _depth < 3:
+                    entries.extend(self.load_zip(io.BytesIO(zf.read(info)), archive_name=f"{resolved}/{inner}", passphrase=passphrase, key=key, _depth=_depth + 1))
+                elif self._is_supported_entry(inner):
+                    entries.append(self._safe_load_entry(zf.read(info), inner, resolved, passphrase, key))
+        self.security.log_event("zip_load", f"Scanned ZIP '{resolved}'; extracted {len(entries)} file(s)")
+        return entries
+
+    def load_folder(
+        self, folder_path: str | os.PathLike[str], passphrase: str | None = None, key: bytes | None = None
+    ) -> list[dict[str, Any]]:
+        """Recursively scan a local folder for data files and ZIP archives."""
+        root_dir = os.fspath(folder_path)
+        if not os.path.isdir(root_dir):
+            raise ValueError(f"Folder not found: {root_dir}")
+        entries: list[dict[str, Any]] = []
+        for cur_root, _, files in os.walk(root_dir):
+            rel_dir = os.path.relpath(cur_root, root_dir)
+            for fname in sorted(files):
+                fpath = os.path.join(cur_root, fname)
+                if fname.lower().endswith(".zip"):
+                    entries.extend(self.load_zip(fpath, archive_name=fname, passphrase=passphrase, key=key))
+                elif self._is_supported_entry(fname):
+                    with open(fpath, "rb") as fh:
+                        rel_path = fname if rel_dir == "." else f"{rel_dir}/{fname}"
+                        entries.append(self._safe_load_entry(fh.read(), rel_path, "(folder)", passphrase, key))
+        self.security.log_event("folder_load", f"Scanned folder '{root_dir}'; found {len(entries)} file(s)")
+        return entries
+
+    def load_many(
+        self, sources: list[Any], passphrase: str | None = None, key: bytes | None = None
+    ) -> list[dict[str, Any]]:
+        """Load any mix of uploaded files, file paths, ZIP archives, and folder paths."""
+        entries: list[dict[str, Any]] = []
+        for src in sources:
+            if isinstance(src, (str, os.PathLike)) and os.path.isdir(src):
+                entries.extend(self.load_folder(src, passphrase=passphrase, key=key))
+            else:
+                raw, name = self._read_source_bytes(src, None)
+                if name.lower().endswith(".zip"):
+                    entries.extend(self.load_zip(io.BytesIO(raw), archive_name=name, passphrase=passphrase, key=key))
+                elif self._is_supported_entry(name):
+                    entries.append(self._safe_load_entry(raw, name, "(upload)", passphrase, key))
+        return entries
+
+    @staticmethod
+    def combine_tables(entries: list[dict[str, Any]], add_source_col: bool = True) -> pd.DataFrame:
+        """Concatenate valid loaded tables vertically with optional provenance columns."""
+        frames: list[pd.DataFrame] = []
+        for item in entries:
+            if item.get("df") is None:
+                continue
+            part = item["df"].copy()
+            if add_source_col:
+                part["_source_file"] = item["name"]
+                part["_source_folder"] = item["folder"]
+            frames.append(part)
+        if not frames:
+            raise ValueError("No valid tables available to combine.")
+        return pd.concat(frames, ignore_index=True)
 
     @staticmethod
     def _read_source_bytes(source: str | os.PathLike[str] | Any, filename: str | None) -> tuple[bytes, str]:
@@ -1573,6 +1677,7 @@ class FlowSightEngine:
         self.model_result: dict[str, Any] | None = None
         self.pii_findings: dict[str, dict[str, Any]] | None = None
         self.last_export_path: str | None = None
+        self.bundle: list[dict[str, Any]] = []
 
     def load_file(self, uploaded_file: Any, filename: str) -> pd.DataFrame:
         """Load file-like upload into engine and return DataFrame."""
@@ -1580,6 +1685,37 @@ class FlowSightEngine:
         self.df, self.report, self.model_result = df, None, None
         self.pii_findings = self.security.detect_pii(df)
         return df
+
+    def load_bundle(
+        self,
+        sources: list[Any],
+        combine: bool = False,
+        passphrase: str | None = None,
+        key: bytes | None = None,
+    ) -> list[dict[str, Any]]:
+        """Load multiple files, ZIP archives, and/or folders into self.bundle."""
+        entries = self.transfer.load_many(sources, passphrase=passphrase, key=key)
+        self.bundle = entries
+        valid = [e for e in entries if e.get("df") is not None]
+        if valid:
+            active = self.transfer.combine_tables(valid) if combine and len(valid) > 1 else valid[0]["df"].copy()
+            self.df, self.report, self.model_result = active, None, None
+            self.pii_findings = self.security.detect_pii(active)
+        return entries
+
+    def inspect_bundle(self, entries: list[dict[str, Any]] | None = None) -> pd.DataFrame:
+        """Run quality scoring and PII scan across every table in a loaded bundle."""
+        rows: list[dict[str, Any]] = []
+        for item in entries if entries is not None else self.bundle:
+            df_item = item.get("df")
+            if df_item is None:
+                rows.append({"File": item["name"], "Folder": item["folder"], "Archive": item["archive"], "Format": item["format"], "Rows": 0, "Cols": 0, "Missing %": None, "Score": None, "Grade": "-", "PII Cols": 0, "Status": f"Error: {item['error']}"})
+                continue
+            q = self.quality_scorer.score(df_item)
+            pii = self.security.detect_pii(df_item)
+            miss_pct = round(100.0 * int(df_item.isna().sum().sum()) / max(df_item.shape[0] * df_item.shape[1], 1), 1)
+            rows.append({"File": item["name"], "Folder": item["folder"], "Archive": item["archive"], "Format": item["format"], "Rows": len(df_item), "Cols": len(df_item.columns), "Missing %": miss_pct, "Score": q["score"], "Grade": q["grade"], "PII Cols": len(pii), "Status": "OK"})
+        return pd.DataFrame(rows)
 
     def load(
         self,

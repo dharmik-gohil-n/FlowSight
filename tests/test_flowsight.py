@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import io
 import os
 import sys
 import tempfile
 import unittest
+import zipfile
 
 import numpy as np
 import pandas as pd
@@ -184,6 +186,41 @@ class TestAutoModelerAndReporting(unittest.TestCase):
             self.assertIn("<!DOCTYPE html>", html_report)
             self.assertIn("<style>", html_report)
             self.assertNotIn("cdn.", html_report)
+
+    def test_multi_zip_xlsx_csv_and_folder_scanning(self) -> None:
+        """Verify loading and checking multiple ZIP archives, XLSX/CSV files, and folders."""
+        engine = FlowSightEngine()
+        df_a = pd.DataFrame({"id": [1, 2], "email": ["a@example.com", "b@example.com"], "amount": [10.0, 20.0]})
+        df_b = pd.DataFrame({"id": [3, 4], "email": ["c@example.com", "d@example.com"], "amount": [30.0, 40.0]})
+        xlsx_bytes = engine.transfer.to_bytes(df_b, fmt="xlsx")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip1_path = os.path.join(tmpdir, "batch1.zip")
+            with zipfile.ZipFile(zip1_path, "w") as zf:
+                zf.writestr("jan/orders.csv", df_a.to_csv(index=False))
+                zf.writestr("jan/orders.xlsx", xlsx_bytes)
+                zf.writestr("__MACOSX/._orders.csv", "junk")
+
+            zip2_buf = io.BytesIO()
+            with zipfile.ZipFile(zip2_buf, "w") as zf:
+                zf.writestr("feb/more_orders.csv", df_b.to_csv(index=False))
+            zip2_buf.seek(0)
+            zip2_buf.name = "batch2.zip"
+
+            sub_dir = os.path.join(tmpdir, "local_folder", "nested")
+            os.makedirs(sub_dir, exist_ok=True)
+            df_a.to_csv(os.path.join(sub_dir, "local.csv"), index=False)
+
+            entries = engine.load_bundle([zip1_path, zip2_buf, os.path.join(tmpdir, "local_folder")])
+            self.assertEqual(len(entries), 4)
+            manifest = engine.inspect_bundle(entries)
+            self.assertEqual(len(manifest), 4)
+            self.assertTrue(all(status == "OK" for status in manifest["Status"]))
+            self.assertTrue(all(cnt >= 1 for cnt in manifest["PII Cols"]))
+
+            combined = engine.transfer.combine_tables(entries)
+            self.assertEqual(len(combined), 8)
+            self.assertIn("_source_file", combined.columns)
 
     def test_code_quality_docstrings_and_max_50_lines(self) -> None:
         """Enforce docstrings and <= 50-line function length across autodata.py and app.py."""

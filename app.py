@@ -91,15 +91,16 @@ def init_state() -> None:
         "file_signature": None, "cleaning_report": None, "pii_findings": None,
         "report": None, "model_result": None, "health_before": None,
         "batch_predictions": None, "schema_report": None, "drift_report": None,
+        "bundle_entries": None, "bundle_manifest": None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = val
 
 
-def set_active_dataset(df: pd.DataFrame, name: str, signature: Any) -> None:
+def set_active_dataset(df: pd.DataFrame, name: str, signature: Any, preserve_bundle: bool = False) -> None:
     """Store a newly loaded dataset in session_state and compute initial profile."""
-    tool = AutoDataTool()
+    tool = st.session_state.tool if preserve_bundle else AutoDataTool()
     st.session_state.tool = tool
     st.session_state.raw_df = df.copy()
     st.session_state.df = df.copy()
@@ -113,28 +114,62 @@ def set_active_dataset(df: pd.DataFrame, name: str, signature: Any) -> None:
     st.session_state.batch_predictions = None
     st.session_state.schema_report = None
     st.session_state.drift_report = None
+    if not preserve_bundle:
+        st.session_state.bundle_entries = None
+        st.session_state.bundle_manifest = None
 
 
 def clear_active_dataset() -> None:
     """Clear active dataset state to return to onboarding screen."""
-    for key in ("raw_df", "df", "dataset_name", "file_signature", "cleaning_report", "pii_findings", "report", "model_result", "health_before", "batch_predictions", "schema_report", "drift_report"):
+    for key in ("raw_df", "df", "dataset_name", "file_signature", "cleaning_report", "pii_findings", "report", "model_result", "health_before", "batch_predictions", "schema_report", "drift_report", "bundle_entries", "bundle_manifest"):
         st.session_state[key] = None
     st.session_state.tool = AutoDataTool()
 
 
-def handle_upload(uploaded_file: Any) -> None:
-    """Load an uploaded CSV/Excel/JSON/Parquet file in-memory."""
-    if uploaded_file is None:
+def _activate_bundle(entries: list[dict[str, Any]], sig: Any, label: str) -> None:
+    """Activate loaded bundle entries, setting first valid table and manifest."""
+    tool: AutoDataTool = st.session_state.tool
+    valid = [e for e in entries if e.get("df") is not None]
+    if not valid:
+        errs = "; ".join(f"{e['name']}: {e['error']}" for e in entries[:3]) or "No CSV/Excel/JSON/Parquet files found."
+        st.error(f"No valid tables loaded ({errs})")
         return
-    sig = (uploaded_file.name, uploaded_file.size)
-    if st.session_state.file_signature != sig:
-        try:
-            loaded_df = st.session_state.tool.load_file(uploaded_file, uploaded_file.name)
-            set_active_dataset(loaded_df, uploaded_file.name, sig)
-            st.toast(f"Loaded {uploaded_file.name} ({len(loaded_df):,} rows)", icon="✅")
-            st.rerun()
-        except Exception as exc:
-            st.error(f"Could not read file: {exc}")
+    manifest = tool.inspect_bundle(entries)
+    first = valid[0]
+    first_label = first["name"] if len(valid) == 1 else f"{first['name']} ({label})"
+    set_active_dataset(first["df"], first_label, sig, preserve_bundle=True)
+    st.session_state.bundle_entries = entries
+    st.session_state.bundle_manifest = manifest
+    st.toast(f"Loaded {len(valid)} table(s) across {len(entries)} scanned file(s)", icon="✅")
+    st.rerun()
+
+
+def handle_uploads(uploaded_files: Any) -> None:
+    """Load one or more uploaded data files or ZIP archives in-memory."""
+    if not uploaded_files:
+        return
+    files = uploaded_files if isinstance(uploaded_files, list) else [uploaded_files]
+    sig = ("upload", tuple((f.name, f.size) for f in files))
+    if st.session_state.file_signature == sig:
+        return
+    try:
+        entries = st.session_state.tool.load_bundle(files)
+        _activate_bundle(entries, sig, f"{len(files)} upload(s)")
+    except Exception as exc:
+        st.error(f"Could not read upload(s): {exc}")
+
+
+def handle_folder_scan(folder_path: str) -> None:
+    """Recursively scan a local folder for CSV, Excel, JSON, Parquet, and ZIP files."""
+    clean_path = folder_path.strip()
+    if not clean_path:
+        st.warning("Enter a folder path to scan.")
+        return
+    try:
+        entries = st.session_state.tool.load_bundle([clean_path])
+        _activate_bundle(entries, ("folder", clean_path, len(entries)), clean_path)
+    except Exception as exc:
+        st.error(f"Folder scan failed: {exc}")
 
 
 def execute_clean_pipeline(df: pd.DataFrame, tool: AutoDataTool, cfg: dict[str, Any], pii_cols: list[str] | None) -> None:
@@ -171,7 +206,11 @@ def render_sidebar() -> dict[str, Any]:
                 st.rerun()
         st.divider()
         st.subheader("📁 Data Source")
-        handle_upload(st.file_uploader("Upload CSV, Excel, JSON, or Parquet", type=["csv", "xlsx", "xls", "json", "parquet"], key="sidebar_uploader"))
+        handle_uploads(st.file_uploader("Upload CSV, Excel, JSON, Parquet, or ZIP(s)", type=["csv", "xlsx", "xls", "json", "parquet", "zip"], accept_multiple_files=True, key="sidebar_uploader"))
+        with st.expander("📂 Scan Local Folder", expanded=False):
+            folder_in = st.text_input("Folder path", placeholder="e.g. D:\\data\\exports", key="sidebar_folder_path")
+            if st.button("🔍 Scan Folder", key="sidebar_scan_btn", **STRETCH):
+                handle_folder_scan(folder_in)
         _render_sidebar_demos()
         st.divider()
         cfg = _render_sidebar_pipeline_controls()
@@ -242,8 +281,14 @@ def render_landing() -> None:
     ]
     for c, (title, body) in zip(cols, cards):
         c.markdown(f'<div class="fs-card"><div class="fs-card-title">{title}</div><p class="fs-card-body">{body}</p></div>', unsafe_allow_html=True)
-    st.markdown("### 📤 Upload Your Dataset")
-    handle_upload(st.file_uploader("Drop CSV, Excel, JSON, or Parquet", type=["csv", "xlsx", "xls", "json", "parquet"], key="landing_uploader"))
+    st.markdown("### 📤 Upload Files, ZIP Archives, or Scan a Folder")
+    u_col, f_col = st.columns([1.6, 1.0])
+    with u_col:
+        handle_uploads(st.file_uploader("Drop one or more CSV, Excel, JSON, Parquet, or ZIP files", type=["csv", "xlsx", "xls", "json", "parquet", "zip"], accept_multiple_files=True, key="landing_uploader"))
+    with f_col:
+        land_folder = st.text_input("Or scan a local folder recursively", placeholder="e.g. D:\\data\\monthly_reports", key="landing_folder_path")
+        if st.button("📂 Scan Folder", key="landing_scan_btn", **STRETCH):
+            handle_folder_scan(land_folder)
     st.markdown("### ⚡ Or Launch a Demo Dataset")
     d1, d2, d3 = st.columns(3)
     if d1.button("🛒 Messy E-Commerce (PII & Outliers)", type="primary", key="land_ecom", **STRETCH):
@@ -563,6 +608,30 @@ def render_export_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, An
             components.html(html_str, height=480, scrolling=True)
 
 
+def render_bundle_panel(tool: AutoDataTool) -> None:
+    """Render multi-file / ZIP / folder quality manifest and table switcher."""
+    entries: list[dict[str, Any]] | None = st.session_state.bundle_entries
+    manifest: pd.DataFrame | None = st.session_state.bundle_manifest
+    if not entries or manifest is None or len(entries) <= 1:
+        return
+    valid = [e for e in entries if e.get("df") is not None]
+    with st.expander(f"📦 Multi-File / ZIP / Folder Check ({len(valid)}/{len(entries)} valid tables)", expanded=True):
+        st.dataframe(manifest, **STRETCH, hide_index=True)
+        if not valid:
+            return
+        labels = [f"{e['folder']}/{e['name']} ({len(e['df']):,} rows)" for e in valid]
+        c1, c2, c3 = st.columns([2.0, 1.0, 1.2])
+        choice = c1.selectbox("Inspect specific file", options=range(len(valid)), format_func=lambda i: labels[i], key="bundle_pick")
+        if c2.button("Load Selected File", **STRETCH):
+            picked = valid[choice]
+            set_active_dataset(picked["df"], picked["name"], st.session_state.file_signature, preserve_bundle=True)
+            st.rerun()
+        if len(valid) > 1 and c3.button("🔗 Combine All Tables", type="primary", **STRETCH):
+            combined = tool.transfer.combine_tables(valid, add_source_col=True)
+            set_active_dataset(combined, f"Combined ({len(valid)} tables)", st.session_state.file_signature, preserve_bundle=True)
+            st.rerun()
+
+
 def main() -> None:
     """Main Streamlit entry point for FlowSight."""
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
@@ -576,6 +645,7 @@ def main() -> None:
     report = st.session_state.report or tool.analyzer.analyze(df)
     pii = st.session_state.pii_findings or {}
     render_active_header(df, report, pii)
+    render_bundle_panel(tool)
     t_clean, t_analyze, t_model, t_export = st.tabs(["🧹 Clean", "📊 Analyze", "🤖 Model", "💾 Export"])
     with t_clean:
         render_clean_tab(df, tool, report, pii, cfg)
