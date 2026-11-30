@@ -288,6 +288,57 @@ class TestStreamlitAppSmoke(unittest.TestCase):
         self.assertIsNotNone(at.session_state["cleaning_report"])
         self.assertEqual(at.session_state["pii_findings"], {})
 
+    def test_full_ui_ux_journey_clean_analyze_model_export(self) -> None:
+        """Exercise all 4 tabs (Clean, Analyze, Model, Export) and dataset reset via AppTest."""
+        from streamlit.testing.v1 import AppTest
+
+        at = AppTest.from_file(os.path.join(ROOT_DIR, "app.py"), default_timeout=45)
+        at.run()
+        self.assertFalse(at.exception)
+
+        # 1. Load E-Com demo and run Clean tab
+        [b for b in at.button if "E-Com" in b.label][0].click().run()
+        [b for b in at.button if "Run Auto-Clean" in b.label][0].click().run()
+        self.assertFalse(at.exception, f"Clean raised: {at.exception}")
+
+        # 2. Analyze tab: target scan, charts subview, and schema/drift subview
+        at.selectbox(key="ana_target").set_value("order_total").run()
+        self.assertFalse(at.exception, f"Target driver scan raised: {at.exception}")
+        self.assertEqual(at.session_state["report"]["target"], "order_total")
+
+        ana_radio = [r for r in at.radio if r.label == "Analyze View"][0]
+        ana_radio.set_value("📊 Distributions & Relationships").run()
+        self.assertFalse(at.exception, f"Charts subview raised: {at.exception}")
+
+        ana_radio = [r for r in at.radio if r.label == "Analyze View"][0]
+        ana_radio.set_value("📐 Schema & Drift").run()
+        [b for b in at.button if "Validate Column Rule" in b.label][0].click().run()
+        [b for b in at.button if "Compare Active vs Original" in b.label][0].click().run()
+        self.assertFalse(at.exception, f"Schema/Drift subview raised: {at.exception}")
+        self.assertIsNotNone(at.session_state["schema_report"])
+        self.assertIsNotNone(at.session_state["drift_report"])
+
+        # 3. Model tab: train models and run What-If prediction
+        tgt_box = [s for s in at.selectbox if "Target column" in s.label][0]
+        tgt_box.set_value("converted").run()
+        [b for b in at.button if "Train & Compare Models" in b.label][0].click().run()
+        self.assertFalse(at.exception, f"Model training raised: {at.exception}")
+        self.assertIsNotNone(at.session_state["model_result"])
+
+        pred_btns = [b for b in at.button if "Predict Outcome" in b.label]
+        if pred_btns:
+            pred_btns[0].click().run()
+            self.assertFalse(at.exception, f"What-If prediction raised: {at.exception}")
+
+        # 4. Export tab encryption toggle + Switch Dataset reset
+        enc_cb = [c for c in at.checkbox if "Encrypt exported files" in c.label][0]
+        enc_cb.check().run()
+        self.assertFalse(at.exception, f"Export encryption toggle raised: {at.exception}")
+
+        [b for b in at.button if "Switch / Clear Dataset" in b.label][0].click().run()
+        self.assertFalse(at.exception, f"Dataset clear raised: {at.exception}")
+        self.assertIsNone(at.session_state["df"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
