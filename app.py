@@ -397,13 +397,18 @@ def render_clean_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, Any
 
 def _render_explore_charts(df: pd.DataFrame, numeric_cols: list[str], all_cols: list[str]) -> None:
     """Render interactive distribution and relationship Altair charts."""
+    if not all_cols or df.empty:
+        st.info("No rows or columns available to plot.")
+        return
     c1, c2 = st.columns(2)
     with c1:
         st.subheader("📊 Distribution Explorer")
         d_col = st.selectbox("Column", options=all_cols, key="dist_col")
         s = df[d_col].dropna()
         fd = alt_field(d_col)
-        if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+        if s.empty:
+            st.info("Selected column contains only missing values.")
+        elif pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
             chart = alt.Chart(pd.DataFrame({d_col: s})).mark_bar(color="#0EA5E9").encode(
                 x=alt.X(f"{fd}:Q", bin=alt.Bin(maxbins=25), title=d_col), y=alt.Y("count()", title="Count")
             ).properties(height=280)
@@ -428,6 +433,19 @@ def _render_explore_charts(df: pd.DataFrame, numeric_cols: list[str], all_cols: 
                 elif y_num:
                     agg = pdf.groupby(x_ax, as_index=False)[y_ax].mean().sort_values(y_ax, ascending=False).head(15)
                     st.altair_chart(alt.Chart(agg).mark_bar(color="#8B5CF6").encode(x=f"{fy}:Q", y=alt.Y(f"{fx}:N", sort="-x")).properties(height=280), **STRETCH)
+                else:
+                    ct = pdf.groupby([x_ax, y_ax]).size().reset_index(name="Count").head(50)
+                    st.altair_chart(alt.Chart(ct).mark_rect().encode(x=f"{fx}:N", y=f"{fy}:N", color=alt.Color("Count:Q", scale=alt.Scale(scheme="blues")), tooltip=[fx, fy, "Count"]).properties(height=280), **STRETCH)
+
+
+def _render_corr_heatmap(corr_mat: pd.DataFrame) -> None:
+    """Render correlation heatmap via Altair without requiring matplotlib."""
+    st.subheader("🔗 Correlation Heatmap")
+    corr_long = corr_mat.round(2).reset_index().melt(id_vars="index", var_name="Feature B", value_name="Correlation").rename(columns={"index": "Feature A"}).dropna()
+    base = alt.Chart(corr_long).encode(x=alt.X("Feature B:N", title=None), y=alt.Y("Feature A:N", title=None))
+    heat = base.mark_rect().encode(color=alt.Color("Correlation:Q", scale=alt.Scale(scheme="redblue", domain=[-1, 1])), tooltip=["Feature A", "Feature B", "Correlation"])
+    txt = base.mark_text(fontSize=11).encode(text=alt.Text("Correlation:Q", format=".2f"), color=alt.condition("abs(datum.Correlation) > 0.5", alt.value("white"), alt.value("#CBD5E1")))
+    st.altair_chart((heat + txt).properties(height=max(260, len(corr_mat.columns) * 34)), **STRETCH)
 
 
 def _render_schema_and_drift(df: pd.DataFrame, tool: AutoDataTool) -> None:
@@ -477,8 +495,7 @@ def render_analyze_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, A
                     for fl in report["quality_flags"]:
                         st.markdown(f"- {fl}")
         if report.get("correlations") is not None and len(report["correlations"].columns) >= 2:
-            st.subheader("🔗 Correlation Heatmap")
-            st.dataframe(report["correlations"].round(3).style.background_gradient(cmap="RdBu_r", vmin=-1, vmax=1), **STRETCH)
+            _render_corr_heatmap(report["correlations"])
         if num_cols:
             st.subheader("📈 Summary Statistics")
             st.dataframe(df[num_cols].describe().T.round(2), **STRETCH)

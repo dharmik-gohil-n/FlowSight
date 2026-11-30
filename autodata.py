@@ -363,8 +363,21 @@ class DataCleaner:
         return out, standardized
 
     @staticmethod
-    def _try_parse_column(series: pd.Series, currency_re: re.Pattern[str]) -> tuple[pd.Series, str | None]:
-        """Attempt boolean, numeric/currency, or datetime conversion for one string series."""
+    def _is_protected_code_or_pii(col_name: str, sample: pd.Series) -> bool:
+        """Return True if column looks like leading-zero codes or PII hints."""
+        lower = col_name.lower().strip()
+        pii_kw = ("zip", "postal", "phone", "mobile", "tel", "ssn", "tax_id", "card", "iban", "account_id", "order_id")
+        if any(k in lower for k in pii_kw):
+            return True
+        if sample.str.match(r"^0\d+$").mean() >= 0.1:
+            return True
+        return False
+
+    @staticmethod
+    def _try_parse_column(
+        series: pd.Series, currency_re: re.Pattern[str], col_name: str = ""
+    ) -> tuple[pd.Series, str | None]:
+        """Attempt boolean, numeric/currency/percent, or datetime conversion for one string series."""
         non_null = series.dropna().astype(str).str.strip()
         if non_null.empty:
             return series, None
@@ -374,11 +387,12 @@ class DataCleaner:
             mapped = series.astype(str).str.strip().str.lower().map({"true": True, "yes": True, "false": False, "no": False})
             if mapped.notna().sum() == series.notna().sum():
                 return mapped.astype("boolean"), "boolean"
-        if sample.apply(lambda v: bool(currency_re.match(v))).mean() >= 0.8:
+        if not DataCleaner._is_protected_code_or_pii(col_name, sample) and sample.apply(lambda v: bool(currency_re.match(v))).mean() >= 0.8:
+            is_pct = sample.str.endswith("%").mean() >= 0.8
             stripped = series.astype(str).str.replace(r"[$€£¥,\s%]", "", regex=True).replace({"nan": np.nan, "None": np.nan, "<NA>": np.nan})
             numeric = pd.to_numeric(stripped, errors="coerce")
             if numeric.notna().sum() / max(len(non_null), 1) >= 0.8:
-                return numeric, "numeric"
+                return (numeric / 100.0 if is_pct else numeric), "numeric"
         if sample.str.contains(r"[-/:]", regex=True).mean() >= 0.8:
             parsed = pd.to_datetime(series, errors="coerce", format="mixed")
             if parsed.notna().sum() / max(len(non_null), 1) >= 0.8:
@@ -390,7 +404,7 @@ class DataCleaner:
         out = df.copy()
         converted: dict[str, str] = {}
         for col in out.select_dtypes(include=["object", "string"]).columns:
-            parsed_col, dtype_label = self._try_parse_column(out[col], self.CURRENCY_RE)
+            parsed_col, dtype_label = self._try_parse_column(out[col], self.CURRENCY_RE, str(col))
             if dtype_label:
                 out[col] = parsed_col
                 converted[str(col)] = dtype_label
@@ -576,7 +590,11 @@ class DataQualityScorer:
             s = df[col]
             if pd.api.types.is_object_dtype(s) or pd.api.types.is_string_dtype(s):
                 sample = s.dropna().astype(str).str.strip().head(100)
-                if not sample.empty and sample.apply(lambda v: bool(self.CURRENCY_RE.match(v))).mean() >= 0.6:
+                if (
+                    not sample.empty
+                    and not DataCleaner._is_protected_code_or_pii(str(col), sample)
+                    and sample.apply(lambda v: bool(self.CURRENCY_RE.match(v))).mean() >= 0.6
+                ):
                     issues += 1.0
         return round(25.0 * max(0.0, 1.0 - issues / n_cols), 1)
 
@@ -713,7 +731,7 @@ class DataAnalyzer:
             "Column": str(col),
             "Role": role,
             "Dtype": str(s.dtype),
-            "Completeness %": round(100.0 * (total_rows - missing) / total_rows, 1),
+            "Completeness %": round(100.0 * (total_rows - missing) / total_rows, 1) if total_rows > 0 else 0.0,
             "Missing": missing,
             "Unique": unique,
             "Summary": summary,
@@ -722,7 +740,7 @@ class DataAnalyzer:
 
     def profile_columns(self, df: pd.DataFrame) -> pd.DataFrame:
         """Build a structured per-column quality and statistical profile."""
-        total_rows = max(len(df), 1)
+        total_rows = len(df)
         return pd.DataFrame([self._profile_one_column(df[col], col, total_rows) for col in df.columns])
 
     def compute_health_score(self, df: pd.DataFrame) -> dict[str, Any]:
@@ -868,13 +886,17 @@ class DriftDetector:
         if ref_s.empty or cur_s.empty:
             return 0.0
         if pd.api.types.is_numeric_dtype(ref_s) and not pd.api.types.is_bool_dtype(ref_s) and ref_s.nunique() > 2:
-            edges = np.unique(np.quantile(ref_s.astype(float), np.linspace(0, 1, bins + 1)))
+            ref_num = pd.to_numeric(ref_s, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna().astype(float)
+            cur_num = pd.to_numeric(cur_s, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna().astype(float)
+            if ref_num.empty or cur_num.empty:
+                return 0.0
+            edges = np.unique(np.quantile(ref_num, np.linspace(0, 1, bins + 1)))
             if len(edges) < 2:
                 return 0.0
             edges[0], edges[-1] = -np.inf, np.inf
-            ref_counts = np.histogram(ref_s.astype(float), bins=edges)[0]
-            cur_counts = np.histogram(cur_s.astype(float), bins=edges)[0]
-            return round(self._psi_from_proportions(ref_counts / len(ref_s), cur_counts / len(cur_s)), 4)
+            ref_counts = np.histogram(ref_num, bins=edges)[0]
+            cur_counts = np.histogram(cur_num, bins=edges)[0]
+            return round(self._psi_from_proportions(ref_counts / len(ref_num), cur_counts / len(cur_num)), 4)
         ref_vc = ref_s.astype(str).value_counts(normalize=True)
         cur_vc = cur_s.astype(str).value_counts(normalize=True)
         keys = sorted(set(ref_vc.index) | set(cur_vc.index))
@@ -1180,9 +1202,12 @@ class DataTransfer:
         if not _HAS_SQLALCHEMY:
             raise ImportError("sqlalchemy is required for SQL operations.")
         engine = create_engine(connection_uri)
-        with engine.connect() as conn:
-            is_query = query_or_table.strip().lower().startswith("select ")
-            df = pd.read_sql_query(sql_text(query_or_table), conn) if is_query else pd.read_sql_table(query_or_table, conn)
+        try:
+            with engine.connect() as conn:
+                is_query = query_or_table.strip().lower().startswith("select ")
+                df = pd.read_sql_query(sql_text(query_or_table), conn) if is_query else pd.read_sql_table(query_or_table, conn)
+        finally:
+            engine.dispose()
         self.security.log_event("sql_read", f"Loaded {len(df)} rows via SQLAlchemy")
         return df
 
@@ -1191,8 +1216,11 @@ class DataTransfer:
         if not _HAS_SQLALCHEMY:
             raise ImportError("sqlalchemy is required for SQL operations.")
         engine = create_engine(connection_uri)
-        with engine.begin() as conn:
-            df.to_sql(table_name, conn, if_exists=if_exists, index=False)
+        try:
+            with engine.begin() as conn:
+                df.to_sql(table_name, conn, if_exists=if_exists, index=False)
+        finally:
+            engine.dispose()
         self.security.log_event("sql_write", f"Wrote {len(df)} rows to table '{table_name}'")
         return len(df)
 
@@ -1409,8 +1437,9 @@ class ModelBuilder:
         """Encode target vector and filter invalid numeric rows if regression."""
         y_raw = work_df[target]
         if task == "classification":
-            y = LabelEncoder().fit(y_raw.astype(str)).transform(y_raw.astype(str))
-            classes = [str(c) for c in LabelEncoder().fit(y_raw.astype(str)).classes_]
+            le = LabelEncoder()
+            y = le.fit_transform(y_raw.astype(str))
+            classes = [str(c) for c in le.classes_]
             return X, y, classes, (y if np.min(np.bincount(y)) >= 2 else None)
         y_num = pd.to_numeric(y_raw, errors="coerce").to_numpy()
         mask = ~np.isnan(y_num)
@@ -1473,6 +1502,8 @@ class ModelBuilder:
             raise ValueError("No usable feature columns remained.")
         X, y, class_names, stratify_arg = self._prepare_target(work_df, target, X, task)
         X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size, random_state=random_state, stratify=stratify_arg)
+        if task == "classification" and len(np.unique(y_train)) < 2:
+            raise ValueError("Training split contains fewer than 2 target classes; add more samples per class.")
         num_cols = [c for c in X.columns if pd.api.types.is_numeric_dtype(X[c]) or pd.api.types.is_bool_dtype(X[c])]
         cat_cols = [c for c in X.columns if c not in num_cols]
         X_train, X_test = self._normalize_frame_dtypes(X_train, num_cols, cat_cols), self._normalize_frame_dtypes(X_test, num_cols, cat_cols)

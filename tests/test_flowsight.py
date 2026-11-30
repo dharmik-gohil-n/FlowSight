@@ -222,6 +222,35 @@ class TestAutoModelerAndReporting(unittest.TestCase):
             self.assertEqual(len(combined), 8)
             self.assertIn("_source_file", combined.columns)
 
+    def test_qa_edge_cases_codes_percentages_psi_empty_and_sql(self) -> None:
+        """Verify leading-zero preservation, % scaling, dirty PSI, 0-row profile, and SQL I/O."""
+        engine = FlowSightEngine()
+        df = pd.DataFrame({
+            "zip_code": ["02138", "02139", "10001", "07030"],
+            "phone": ["5551234567", "5552345678", "5553456789", "5554567890"],
+            "discount_pct": ["10%", "20%", "30%", "40%"],
+        })
+        cleaned = engine.cleaner.clean(df, cap_outliers=False)
+        self.assertEqual(cleaned["zip_code"].iloc[0], "02138")
+        self.assertIn("phone", engine.security.detect_pii(cleaned))
+        self.assertAlmostEqual(float(cleaned["discount_pct"].iloc[0]), 0.10, places=4)
+
+        empty_prof = engine.analyzer.profile_columns(pd.DataFrame({"a": pd.Series(dtype=float)}))
+        self.assertEqual(float(empty_prof["Completeness %"].iloc[0]), 0.0)
+
+        dirty_psi = engine.drift_detector.compute_psi(
+            pd.Series([1.0, 2.0, 3.0, 4.0, 5.0]),
+            pd.Series(["1.0", "bad", np.inf, "4.0"]),
+        )
+        self.assertGreaterEqual(dirty_psi, 0.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            uri = f"sqlite:///{os.path.join(tmpdir, 'qa.db')}"
+            written = engine.transfer.write_sql(cleaned, uri, "qa_table")
+            self.assertEqual(written, 4)
+            loaded_sql = engine.transfer.read_sql(uri, "qa_table")
+            self.assertEqual(len(loaded_sql), 4)
+
     def test_code_quality_docstrings_and_max_50_lines(self) -> None:
         """Enforce docstrings and <= 50-line function length across autodata.py and app.py."""
         for fname in ("autodata.py", "app.py"):
