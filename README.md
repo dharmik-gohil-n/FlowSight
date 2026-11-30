@@ -12,13 +12,17 @@
 | `DataCleaner` | Column deduplication, text/null standardization, currency/boolean/datetime type inference, deduplication, median/mode imputation, idempotent IQR outlier capping |
 | `DataQualityScorer` | 0–100 score + letter grade (`A`–`F`) across Completeness, Uniqueness, Validity, and Consistency |
 | `SchemaValidator` | Rule-based validation (`dtype`, `min`, `max`, `regex`, `nullable`) with per-column violation details |
-| `DataAnalyzer` | Column profiling, summary statistics, Pearson correlation matrix with strong-pair detection (`\|r\| ≥ 0.7`), automated insights, and target driver scans |
+| `DataAnalyzer` | Column profiling, summary statistics, Pearson correlation matrix with strong-pair detection (`\|r\| ≥ 0.7`), time-series rolling trends, automated insights, and target driver scans |
 | `DriftDetector` | Population Stability Index (`PSI`) across numeric and categorical features (`none`, `moderate`, `significant`) |
 | `PrivacyEnhancer` | k-anonymity verification across quasi-identifiers, Laplace differential-privacy noise injection, and SHA-256 dataset fingerprinting |
-| `DataTransfer` | Auto-format load/export for CSV, Excel (`.xlsx`), JSON, Parquet, encrypted `.enc` files, and SQLAlchemy (`read_sql` / `write_sql`) |
-| `ModelBuilder` | Auto-detects classification vs. regression; benchmarks RandomForest, GradientBoosting, and Logistic/Ridge Regression with 5-fold CV, optional `RandomizedSearchCV` tuning, feature importance, ROC/residual diagnostics, and `predict()` with confidence scores |
-| `ReportGenerator` | Self-contained, styled HTML5 report generator with zero external template dependencies |
-| `FlowSightEngine` | High-level orchestrator (`load`, `clean`, `analyze`, `model`, `export`, `full_pipeline`) with `AutoDataTool` alias |
+| `DataTransfer` | Auto-format load/export for CSV, Excel (`.xlsx`), JSON, Parquet, multi-ZIP archives, recursive folder scanning, encrypted `.enc` files, and SQLAlchemy (`read_sql` / `write_sql`) |
+| `ModelBuilder` | Auto-detects classification vs. regression; benchmarks RandomForest, GradientBoosting, and Logistic/Ridge Regression with 5-fold CV, chronological time splits, class balancing, `RandomizedSearchCV` tuning, PR-AUC & threshold optimization, permutation importance, local `explain_single()` drivers, and `predict()` |
+| `ReportGenerator` | Self-contained styled HTML5 report generator + reproducible Python pipeline script generator (`.py`) |
+| `LeakageAndCollinearityGuard` | Target leakage detector (`\|r\| ≥ 0.95` / pure group determinants) and per-feature Variance Inflation Factor (`VIF`) check |
+| `HypothesisTester` | Welch's t-test, Mann-Whitney U, Cohen's d, Chi-Square, and Cramér's V significance testing |
+| `UnsupervisedLab` | Isolation Forest multivariate anomaly detection and K-Means clustering with silhouette scoring & 2D PCA |
+| `FeatureAndSQLWorkbench` | In-memory read-only SQLite SQL sandbox (`SELECT` / `WITH`) and feature engineering (`log1p`, `zscore`, `ratio`, `diff`, `quantile_bin`) |
+| `FlowSightEngine` | High-level orchestrator (`load`, `load_bundle`, `inspect_bundle`, `clean`, `analyze`, `model`, `export`, `full_pipeline`) with `AutoDataTool` alias |
 
 ---
 

@@ -372,6 +372,34 @@ def _render_pii_and_privacy_panel(df: pd.DataFrame, tool: AutoDataTool, pii: dic
     return selected
 
 
+def _render_sql_and_features_panel(df: pd.DataFrame, tool: AutoDataTool) -> None:
+    """Render Feature Engineering transforms and read-only SQLite SQL sandbox."""
+    with st.expander("🧪 Feature Engineering & In-Memory SQL Workbench", expanded=False):
+        num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if not pd.api.types.is_bool_dtype(df[c])]
+        f_col, s_col = st.columns(2)
+        with f_col:
+            st.markdown("**Create Engineered Feature**")
+            if num_cols:
+                op = st.selectbox("Transform", ["log1p", "zscore", "quantile_bin", "ratio", "diff"], key="fe_op")
+                col_a = st.selectbox("Column A", num_cols, key="fe_a")
+                col_b = st.selectbox("Column B", num_cols, key="fe_b") if op in ("ratio", "diff") else None
+                new_name = st.text_input("New column name", value=f"{col_a}_{op}", key="fe_name")
+                if st.button("➕ Apply Feature Transform", key="fe_apply", **STRETCH):
+                    updated = tool.workbench.apply_transform(df, op=op, col_a=col_a, col_b=col_b, new_col=new_name)
+                    st.session_state.df = updated
+                    st.session_state.report = tool.analyzer.analyze(updated)
+                    st.rerun()
+        with s_col:
+            st.markdown("**Read-Only SQL Query (`table = data`)**")
+            sql_q = st.text_area("SQL SELECT", value="SELECT * FROM data LIMIT 20", height=95, key="sql_query")
+            if st.button("▶️ Run SQL Query", key="sql_run", **STRETCH):
+                try:
+                    res_df = tool.workbench.run_sql(df, sql_q)
+                    st.dataframe(res_df.head(50), **STRETCH)
+                except Exception as exc:
+                    st.error(f"SQL error: {exc}")
+
+
 def render_clean_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, Any], pii: dict[str, Any], cfg: dict[str, Any]) -> None:
     """Render Clean & Govern tab with quality gauge, PII controls, and data preview."""
     _render_quality_gauge(report["health"])
@@ -389,6 +417,7 @@ def render_clean_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, Any
     if st.session_state.cleaning_report:
         cr = st.session_state.cleaning_report
         st.caption(f"Last clean: removed **{cr['duplicates_removed']}** dupes · parsed **{len(cr['converted_types'])}** types · capped **{cr['total_outliers_capped']}** outliers")
+    _render_sql_and_features_panel(df, tool)
     st.subheader("🔎 Data Preview")
     q = st.text_input("Filter rows containing text", placeholder="Search across columns...", key="preview_search")
     prev = df if not q.strip() else df[df.astype(str).apply(lambda c: c.str.contains(q.strip(), case=False, na=False, regex=False)).any(axis=1)]
@@ -472,41 +501,123 @@ def _render_schema_and_drift(df: pd.DataFrame, tool: AutoDataTool) -> None:
             st.dataframe(pd.DataFrame(dr["columns"]), **STRETCH, hide_index=True)
 
 
+def _render_hypothesis_panel(df: pd.DataFrame, tool: AutoDataTool) -> None:
+    """Render statistical A/B and group significance testing UI."""
+    st.subheader("🧪 Statistical Hypothesis Testing (A/B & Segments)")
+    cat_cols = [c for c in df.columns if 2 <= df[c].nunique(dropna=True) <= 20]
+    if not cat_cols or len(df.columns) < 2:
+        st.info("Need a grouping column (2–20 distinct values) and a target column.")
+        return
+    c1, c2 = st.columns(2)
+    grp_col = c1.selectbox("Grouping / Segment column", cat_cols, key="hyp_group")
+    tgt_col = c2.selectbox("Target metric / outcome", [c for c in df.columns if c != grp_col], key="hyp_target")
+    if st.button("Run Significance Test", type="primary", key="hyp_run"):
+        try:
+            res = tool.hypothesis.compare_groups(df, grp_col, tgt_col)
+            badge = "Statistically Significant ✅ (p < 0.05)" if res["significant"] else "Not Significant (p ≥ 0.05)"
+            st.success(f"**{res['test_type']}** · {badge}")
+            st.json({k: v for k, v in res.items() if k != "contingency"})
+        except Exception as exc:
+            st.error(f"Hypothesis test failed: {exc}")
+
+
+def _render_unsupervised_panel(df: pd.DataFrame, tool: AutoDataTool) -> None:
+    """Render Isolation Forest anomaly detection and K-Means PCA clustering UI."""
+    a_col, c_col = st.columns(2)
+    with a_col:
+        st.subheader("🚨 Multivariate Anomalies (Isolation Forest)")
+        contam = st.slider("Expected outlier rate", 0.01, 0.20, 0.05, 0.01, key="iso_contam")
+        if st.button("Detect Anomalies", key="iso_btn", **STRETCH):
+            ares = tool.unsupervised.detect_anomalies(df, contamination=contam)
+            st.caption(f"Flagged **{ares['anomaly_count']}** anomalies ({ares['anomaly_pct']}%)")
+            st.dataframe(ares["anomalies"].head(20), **STRETCH)
+    with c_col:
+        st.subheader("🧩 Customer / Row Segmentation (K-Means)")
+        k_val = st.slider("Number of clusters (K)", 2, 8, 4, key="km_k")
+        if st.button("Run K-Means Clustering", key="km_btn", **STRETCH):
+            kres = tool.unsupervised.segment_clusters(df, n_clusters=k_val)
+            st.caption(f"Silhouette Score: **{kres['silhouette']:.4f}**")
+            st.altair_chart(alt.Chart(kres["pca_df"]).mark_circle(size=55, opacity=0.75).encode(x="PC1:Q", y="PC2:Q", color="Cluster:N", tooltip=["Cluster", "PC1", "PC2"]).properties(height=240), **STRETCH)
+            st.dataframe(kres["summary"], **STRETCH, hide_index=True)
+
+
+def _render_insights_subview(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, Any], num_cols: list[str]) -> None:
+    """Render insights, target driver scan, VIF check, time-series trend, and correlations."""
+    l_col, r_col = st.columns([1.3, 1.0])
+    with r_col:
+        t_opts = ["None"] + num_cols
+        cur = report.get("target")
+        sel = st.selectbox("Numeric target for driver scan", t_opts, index=t_opts.index(cur) if cur in t_opts else 0, key="ana_target")
+        tgt = None if sel == "None" else sel
+        if tgt != cur:
+            report = tool.analyzer.analyze(df, target=tgt)
+            st.session_state.report = report
+    with l_col:
+        st.subheader("🔍 Automated Insights")
+        for item in report["insights"]:
+            st.markdown(f"- {item}")
+        if report["quality_flags"]:
+            with st.expander(f"⚠️ {len(report['quality_flags'])} Quality Note(s)", expanded=False):
+                for fl in report["quality_flags"]:
+                    st.markdown(f"- {fl}")
+    dt_cols = [c for c in df.columns if pd.api.types.is_datetime64_any_dtype(df[c])]
+    if dt_cols and num_cols:
+        with st.expander("📈 Time-Series Rolling Trend", expanded=False):
+            ts_df = tool.analyzer.time_series_summary(df, dt_cols[0], num_cols[0])
+            if not ts_df.empty:
+                st.altair_chart(alt.Chart(ts_df).mark_line(color="#38BDF8").encode(x="Date:T", y="RollingMean:Q", tooltip=["Date", "Value", "RollingMean"]).properties(height=220), **STRETCH)
+    if len(num_cols) >= 2:
+        with st.expander("🧮 Multicollinearity Check (VIF)", expanded=False):
+            vif_rows = tool.leakage_guard.compute_vif(df, num_cols)
+            if vif_rows:
+                st.dataframe(pd.DataFrame(vif_rows), **STRETCH, hide_index=True)
+    if report.get("correlations") is not None and len(report["correlations"].columns) >= 2:
+        _render_corr_heatmap(report["correlations"])
+    if num_cols:
+        st.subheader("📈 Summary Statistics")
+        st.dataframe(df[num_cols].describe().T.round(2), **STRETCH)
+
+
 def render_analyze_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, Any]) -> None:
-    """Render Analyze tab with insights, correlation heatmap, schema & drift tools."""
+    """Render Analyze tab with insights, charts, hypothesis tests, clustering, and drift."""
     num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if not pd.api.types.is_bool_dtype(df[c])]
-    view = st.radio("Analyze View", ["✨ Insights & Correlations", "📊 Distributions & Relationships", "📐 Schema & Drift"], horizontal=True, label_visibility="collapsed")
+    views = ["✨ Insights & Correlations", "📊 Distributions & Relationships", "🧪 Hypothesis Tests", "🔍 Unsupervised Lab", "📐 Schema & Drift"]
+    view = st.radio("Analyze View", views, horizontal=True, label_visibility="collapsed")
     if view == "✨ Insights & Correlations":
-        l_col, r_col = st.columns([1.3, 1.0])
-        with r_col:
-            t_opts = ["None"] + num_cols
-            cur = report.get("target")
-            sel = st.selectbox("Numeric target for driver scan", t_opts, index=t_opts.index(cur) if cur in t_opts else 0, key="ana_target")
-            tgt = None if sel == "None" else sel
-            if tgt != cur:
-                report = tool.analyzer.analyze(df, target=tgt)
-                st.session_state.report = report
-        with l_col:
-            st.subheader("🔍 Automated Insights")
-            for item in report["insights"]:
-                st.markdown(f"- {item}")
-            if report["quality_flags"]:
-                with st.expander(f"⚠️ {len(report['quality_flags'])} Quality Note(s)", expanded=False):
-                    for fl in report["quality_flags"]:
-                        st.markdown(f"- {fl}")
-        if report.get("correlations") is not None and len(report["correlations"].columns) >= 2:
-            _render_corr_heatmap(report["correlations"])
-        if num_cols:
-            st.subheader("📈 Summary Statistics")
-            st.dataframe(df[num_cols].describe().T.round(2), **STRETCH)
+        _render_insights_subview(df, tool, report, num_cols)
     elif view == "📊 Distributions & Relationships":
         _render_explore_charts(df, num_cols, df.columns.tolist())
+    elif view == "🧪 Hypothesis Tests":
+        _render_hypothesis_panel(df, tool)
+    elif view == "🔍 Unsupervised Lab":
+        _render_unsupervised_panel(df, tool)
     else:
         _render_schema_and_drift(df, tool)
 
 
+def _render_threshold_optimizer(ev: dict[str, Any]) -> None:
+    """Render binary classification threshold slider and Precision/Recall curve."""
+    if not ev.get("threshold_curve") or not ev.get("test_probs"):
+        return
+    with st.expander("🎚️ Decision Threshold Optimizer & PR Curve", expanded=False):
+        opt_th = float(ev.get("optimal_threshold", 0.5))
+        th = st.slider("Classification cutoff threshold", 0.1, 0.9, opt_th, 0.05, key="clf_threshold")
+        probs = np.array(ev["test_probs"])
+        y_true = np.array(ev["test_y"])
+        preds_th = (probs >= th).astype(int)
+        tp = int(((preds_th == 1) & (y_true == 1)).sum())
+        fp = int(((preds_th == 1) & (y_true == 0)).sum())
+        fn = int(((preds_th == 0) & (y_true == 1)).sum())
+        prec = tp / max(tp + fp, 1)
+        rec = tp / max(tp + fn, 1)
+        f1_v = (2 * prec * rec / max(prec + rec, 1e-9))
+        st.caption(f"At threshold **{th:.2f}** (F1-optimal={opt_th:.2f}): Precision={prec:.3f} · Recall={rec:.3f} · F1={f1_v:.3f}")
+        pr = ev["pr_curve"]
+        st.altair_chart(alt.Chart(pd.DataFrame({"Recall": pr["recall"], "Precision": pr["precision"]})).mark_line(color="#10B981", strokeWidth=2.5).encode(x="Recall:Q", y="Precision:Q").properties(title=f"Precision-Recall Curve (PR AUC={pr['pr_auc']:.4f})", height=220), **STRETCH)
+
+
 def _render_model_diagnostics(res: dict[str, Any]) -> None:
-    """Render confusion matrix, ROC curve, or regression residual plots."""
+    """Render confusion matrix, ROC/PR curves, or regression residual plots."""
     ev = res["evaluation"]
     if res["task"] == "classification":
         cm, classes = np.array(ev["confusion_matrix"]), ev["class_names"]
@@ -517,10 +628,10 @@ def _render_model_diagnostics(res: dict[str, Any]) -> None:
             c1, c2 = st.columns(2)
             c1.altair_chart(cm_chart, **STRETCH)
             roc = ev["roc_curve"]
-            roc_chart = alt.Chart(pd.DataFrame({"FPR": roc["fpr"], "TPR": roc["tpr"]})).mark_line(color="#38BDF8", strokeWidth=2.5).encode(x="FPR:Q", y="TPR:Q").properties(title=f"ROC Curve (AUC={roc['auc']:.4f})", height=250)
-            c2.altair_chart(roc_chart, **STRETCH)
+            c2.altair_chart(alt.Chart(pd.DataFrame({"FPR": roc["fpr"], "TPR": roc["tpr"]})).mark_line(color="#38BDF8", strokeWidth=2.5).encode(x="FPR:Q", y="TPR:Q").properties(title=f"ROC Curve (AUC={roc['auc']:.4f})", height=250), **STRETCH)
         else:
             st.altair_chart(cm_chart, **STRETCH)
+        _render_threshold_optimizer(ev)
     else:
         ev_df = pd.DataFrame({"Actual": ev["actual"], "Predicted": ev["predicted"], "Residual": ev["residuals"]})
         c1, c2 = st.columns(2)
@@ -529,7 +640,7 @@ def _render_model_diagnostics(res: dict[str, Any]) -> None:
 
 
 def _render_prediction_playground(df: pd.DataFrame, tool: AutoDataTool, res: dict[str, Any]) -> None:
-    """Render What-If single prediction form and batch CSV scoring tool."""
+    """Render What-If predictor (with local feature contributions) and batch CSV scoring."""
     st.markdown("#### 🔮 Prediction Playground")
     mode = st.radio("Mode", ["Single What-If", "Batch CSV Scoring"], horizontal=True, label_visibility="collapsed", key="ml_mode")
     if mode == "Single What-If":
@@ -545,13 +656,15 @@ def _render_prediction_playground(df: pd.DataFrame, tool: AutoDataTool, res: dic
                 out = tool.modeler.predict(inputs)
                 conf = f" (confidence: **{out['confidence'] * 100:.1f}%**)" if out["confidence"] is not None else ""
                 st.success(f"Predicted **{res['target']}**: `{out['prediction']}`{conf}")
+                contribs = tool.modeler.explain_single(inputs)
+                if contribs:
+                    st.altair_chart(alt.Chart(pd.DataFrame(contribs)).mark_bar().encode(x=alt.X("contribution:Q", title="Delta vs Baseline"), y=alt.Y("feature:N", sort="-x", title=None), color=alt.condition(alt.datum.contribution >= 0, alt.value("#10B981"), alt.value("#EF4444"))).properties(height=180, title="Local Feature Contributions"), **STRETCH)
     else:
         b_file = st.file_uploader("Upload CSV to score", type=["csv"], key="batch_csv_up")
         if b_file is not None:
             try:
-                scored = tool.modeler.predict(tool.load_file(b_file, b_file.name))
-                st.session_state.batch_predictions = scored
-                st.success(f"Scored {len(scored):,} rows!")
+                st.session_state.batch_predictions = tool.modeler.predict(tool.load_file(b_file, b_file.name))
+                st.success(f"Scored {len(st.session_state.batch_predictions):,} rows!")
             except Exception as exc:
                 st.error(f"Batch scoring failed: {exc}")
         if st.session_state.batch_predictions is not None:
@@ -560,33 +673,51 @@ def _render_prediction_playground(df: pd.DataFrame, tool: AutoDataTool, res: dic
 
 
 def render_model_tab(df: pd.DataFrame, tool: AutoDataTool) -> None:
-    """Render AutoML Model Studio tab."""
+    """Render AutoML Model Studio with leakage guard, chronological split, and imbalance options."""
     all_cols = df.columns.tolist()
-    c1, c2, c3, c4 = st.columns([1.3, 0.8, 0.7, 1.2])
+    dt_cols = ["None (Random Split)"] + [c for c in all_cols if pd.api.types.is_datetime64_any_dtype(df[c])]
+    c1, c2, c3, c4 = st.columns([1.2, 0.8, 1.0, 1.2])
     target = c1.selectbox("🎯 Target column", ["Select..."] + all_cols)
     split = c2.slider("Test %", 10, 40, 20, 5) / 100.0
-    tune = c3.checkbox("Tune (CV)", value=False, help="Run RandomizedSearchCV hyperparameter tuning.")
+    time_pick = c3.selectbox("Split strategy", dt_cols, key="ml_time_col")
     excl = c4.multiselect("Exclude", [c for c in all_cols if c != target])
-    if target != "Select..." and st.button("🚀 Train & Compare Models", type="primary"):
-        with st.spinner("Training & cross-validating models..."):
-            try:
-                st.session_state.model_result = tool.modeler.build(df, target=target, test_size=split, exclude_cols=excl, tune=tune)
-                st.toast(f"Best: {st.session_state.model_result['best_model_name']}", icon="🏆")
-            except Exception as exc:
-                st.error(f"Training failed: {exc}")
+    o1, o2, _ = st.columns([1.0, 1.2, 2.0])
+    tune = o1.checkbox("Tune (CV)", value=False, help="Run RandomizedSearchCV tuning.")
+    balance = o2.checkbox("Balance classes", value=False, help="Apply balanced class weights for imbalanced targets.")
+    time_col = None if time_pick == "None (Random Split)" else time_pick
+    if target != "Select...":
+        leak_flags = tool.leakage_guard.check_leakage(df[[c for c in all_cols if c not in excl]], target)
+        if leak_flags:
+            st.warning(f"⚠️ Potential target leakage detected: {', '.join(f['Column'] + ' (' + f['Signal'] + ')' for f in leak_flags)}")
+        if st.button("🚀 Train & Compare Models", type="primary"):
+            with st.spinner("Training & cross-validating models..."):
+                try:
+                    st.session_state.model_result = tool.modeler.build(df, target=target, test_size=split, exclude_cols=excl, tune=tune, time_col=time_col, balance_classes=balance)
+                    st.toast(f"Best: {st.session_state.model_result['best_model_name']}", icon="🏆")
+                except Exception as exc:
+                    st.error(f"Training failed: {exc}")
+    _render_model_results(df, tool)
+
+
+def _render_model_results(df: pd.DataFrame, tool: AutoDataTool) -> None:
+    """Render trained model leaderboard, permutation/feature importances, and diagnostics."""
     res = st.session_state.model_result
-    if res:
-        st.success(f"🏆 Best Model: **{res['best_model_name']}** ({res['primary_metric_name']} = **{res['primary_metric_value']:.4f}**)")
-        l_col, r_col = st.columns(2)
-        l_col.dataframe(pd.DataFrame(res["leaderboard"]), **STRETCH, hide_index=True)
-        if res["feature_importance"]:
-            r_col.altair_chart(alt.Chart(pd.DataFrame(res["feature_importance"])).mark_bar(color="#0EA5E9").encode(x="importance:Q", y=alt.Y("feature:N", sort="-x", title=None)).properties(height=230), **STRETCH)
-        _render_model_diagnostics(res)
-        _render_prediction_playground(df, tool, res)
+    if not res:
+        return
+    st.success(f"🏆 Best Model: **{res['best_model_name']}** ({res['primary_metric_name']} = **{res['primary_metric_value']:.4f}** · Split: `{res.get('split_strategy', 'random')}`)")
+    l_col, r_col = st.columns(2)
+    l_col.dataframe(pd.DataFrame(res["leaderboard"]), **STRETCH, hide_index=True)
+    imp_mode = r_col.radio("Importance", ["Model Importance", "Permutation Importance"], horizontal=True, label_visibility="collapsed", key="imp_view")
+    if imp_mode == "Permutation Importance" and res.get("permutation_importance"):
+        r_col.altair_chart(alt.Chart(pd.DataFrame(res["permutation_importance"])).mark_bar(color="#8B5CF6").encode(x="importance_mean:Q", y=alt.Y("feature:N", sort="-x", title=None)).properties(height=210), **STRETCH)
+    elif res["feature_importance"]:
+        r_col.altair_chart(alt.Chart(pd.DataFrame(res["feature_importance"])).mark_bar(color="#0EA5E9").encode(x="importance:Q", y=alt.Y("feature:N", sort="-x", title=None)).properties(height=210), **STRETCH)
+    _render_model_diagnostics(res)
+    _render_prediction_playground(df, tool, res)
 
 
-def render_export_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, Any]) -> None:
-    """Render Export & Audit tab with CSV/JSON/HTML/Model downloads and encryption."""
+def render_export_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, Any], cfg: dict[str, Any] | None = None) -> None:
+    """Render Export & Audit tab with CSV/JSON/HTML/Model/Python script downloads."""
     encrypt_on = st.checkbox("🔐 Encrypt exported files (Fernet)", value=False)
     passphrase = st.text_input("Optional passphrase (uses session key if blank)", type="password") if encrypt_on else ""
     if encrypt_on and not passphrase:
@@ -613,16 +744,18 @@ def render_export_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, An
         hb, hn = prep(html_str.encode("utf-8"), "flowsight_report.html")
         st.download_button("⬇️ Download HTML Report", hb, hn, "application/octet-stream" if encrypt_on else "text/html", **STRETCH)
     with e3:
-        st.markdown("#### 🤖 Model & Audit")
-        if tool.modeler.best_pipeline is not None and st.session_state.model_result is not None:
-            mb, mn = prep(pickle.dumps({"pipeline": tool.modeler.best_pipeline, "metadata": {k: v for k, v in st.session_state.model_result.items() if k != "evaluation"}}), "flowsight_model.pkl")
+        st.markdown("#### 🤖 Model & Code")
+        m_res = st.session_state.model_result
+        if tool.modeler.best_pipeline is not None and m_res is not None:
+            mb, mn = prep(pickle.dumps({"pipeline": tool.modeler.best_pipeline, "metadata": {k: v for k, v in m_res.items() if k != "evaluation"}}), "flowsight_model.pkl")
             st.download_button("⬇️ Download Model (.pkl)", mb, mn, "application/octet-stream", **STRETCH)
+        py_script = tool.reporter.generate_pipeline_script(st.session_state.dataset_name or "dataset.csv", target=m_res["target"] if m_res else None, cleaning_cfg=cfg)
+        st.download_button("🐍 Download Pipeline (.py)", py_script.encode("utf-8"), "flowsight_pipeline.py", "text/x-python", **STRETCH)
         st.download_button("⬇️ Audit Log (JSON)", json.dumps(tool.security.audit_log, indent=2).encode("utf-8"), "flowsight_audit.json", "application/json", **STRETCH)
     with st.expander("🌐 Preview Standalone HTML Report", expanded=False):
-        if hasattr(st, "iframe"):
-            st.iframe(html_str, height=480)
-        else:
-            components.html(html_str, height=480, scrolling=True)
+        st.iframe(html_str, height=480) if hasattr(st, "iframe") else components.html(html_str, height=480, scrolling=True)
+    with st.expander("🐍 Preview Reproducible Python Script", expanded=False):
+        st.code(py_script, language="python")
 
 
 def render_bundle_panel(tool: AutoDataTool) -> None:
@@ -671,7 +804,7 @@ def main() -> None:
     with t_model:
         render_model_tab(df, tool)
     with t_export:
-        render_export_tab(df, tool, report)
+        render_export_tab(df, tool, report, cfg)
     st.divider()
     st.caption("🌊 FlowSight · All processing happens strictly in-memory. Uploaded files are never written to disk.")
 

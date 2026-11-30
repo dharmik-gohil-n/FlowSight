@@ -264,6 +264,75 @@ class TestAutoModelerAndReporting(unittest.TestCase):
                     self.assertIsNotNone(ast.get_docstring(node), f"{fname}:{node.name} missing docstring")
 
 
+class TestDataScienceWorkbench(unittest.TestCase):
+    """Tests for Leakage/VIF, Time Split, PR-AUC/Thresholds, Hypothesis, Unsupervised, SQL, and .py Export."""
+
+    def test_leakage_vif_and_hypothesis_testing(self) -> None:
+        """Verify target leakage detection, VIF multicollinearity, and t-test/Chi-Square tests."""
+        engine = FlowSightEngine()
+        rng = np.random.default_rng(7)
+        x1 = rng.normal(10, 2, 100)
+        df = pd.DataFrame({
+            "x1": x1, "x1_copy": x1 * 2.0 + 0.01, "target": x1 * 3.0 + 1.0,
+            "segment": ["A"] * 50 + ["B"] * 50,
+            "outcome": [1] * 45 + [0] * 5 + [0] * 45 + [1] * 5,
+            "metric": np.concatenate([rng.normal(100, 5, 50), rng.normal(130, 5, 50)]),
+        })
+        leaks = engine.leakage_guard.check_leakage(df, "target")
+        self.assertTrue(any(f["Column"] == "x1" for f in leaks))
+        vifs = engine.leakage_guard.compute_vif(df, ["x1", "x1_copy"])
+        self.assertTrue(any(r["Status"] == "high" for r in vifs))
+
+        num_test = engine.hypothesis.compare_groups(df, "segment", "metric")
+        self.assertTrue(num_test["significant"])
+        self.assertLess(num_test["p_value"], 0.001)
+
+        cat_test = engine.hypothesis.compare_groups(df, "segment", "outcome")
+        self.assertTrue(cat_test["significant"])
+        self.assertGreater(cat_test["effect_size"], 0.5)
+
+    def test_chronological_split_imbalance_pr_auc_permutation_and_explain(self) -> None:
+        """Verify chronological split, class balancing, PR AUC, threshold curve, permutation, and explain_single."""
+        engine = FlowSightEngine()
+        df = generate_sample_dataset("ecommerce_messy")
+        engine.load(df).clean(normalize_case="title")
+        res = engine.modeler.build(
+            engine.df, target="converted", time_col="order_date", balance_classes=True, cv_folds=3
+        )
+        self.assertIn("chronological", res["split_strategy"])
+        self.assertIn("pr_curve", res["evaluation"])
+        self.assertIn("optimal_threshold", res["evaluation"])
+        self.assertTrue(res["permutation_importance"])
+        self.assertIsNotNone(res["leaderboard"][0]["PR AUC"])
+
+        sample = {m["name"]: m["default"] for m in res["feature_meta"]}
+        contribs = engine.modeler.explain_single(sample)
+        self.assertTrue(isinstance(contribs, list))
+        ts_df = engine.analyzer.time_series_summary(engine.df, "order_date", "order_total")
+        self.assertIn("RollingMean", ts_df.columns)
+
+    def test_unsupervised_sql_transforms_and_script_export(self) -> None:
+        """Verify IsolationForest, KMeans, read-only SQL, feature transforms, and .py export."""
+        engine = FlowSightEngine()
+        df = generate_sample_dataset("saas_churn")
+        anom = engine.unsupervised.detect_anomalies(df, contamination=0.05)
+        self.assertGreater(anom["anomaly_count"], 0)
+        clust = engine.unsupervised.segment_clusters(df, n_clusters=3)
+        self.assertEqual(clust["n_clusters"], 3)
+        self.assertIn("PC1", clust["pca_df"].columns)
+
+        fe_df = engine.workbench.apply_transform(df, op="log1p", col_a="monthly_spend_usd", new_col="log_spend")
+        self.assertIn("log_spend", fe_df.columns)
+        sql_res = engine.workbench.run_sql(fe_df, "SELECT plan_tier, COUNT(*) AS cnt FROM data GROUP BY plan_tier")
+        self.assertEqual(len(sql_res), 3)
+        with self.assertRaises(ValueError):
+            engine.workbench.run_sql(fe_df, "DROP TABLE data")
+
+        script = engine.reporter.generate_pipeline_script("saas.csv", target="churned", balance_classes=True)
+        self.assertIn("FlowSightEngine", script)
+        self.assertIn("balance_classes=True", script)
+
+
 class TestStreamlitAppSmoke(unittest.TestCase):
     """UI smoke test using Streamlit AppTest."""
 
@@ -309,6 +378,17 @@ class TestStreamlitAppSmoke(unittest.TestCase):
         ana_radio = [r for r in at.radio if r.label == "Analyze View"][0]
         ana_radio.set_value("📊 Distributions & Relationships").run()
         self.assertFalse(at.exception, f"Charts subview raised: {at.exception}")
+
+        ana_radio = [r for r in at.radio if r.label == "Analyze View"][0]
+        ana_radio.set_value("🧪 Hypothesis Tests").run()
+        [b for b in at.button if "Run Significance Test" in b.label][0].click().run()
+        self.assertFalse(at.exception, f"Hypothesis subview raised: {at.exception}")
+
+        ana_radio = [r for r in at.radio if r.label == "Analyze View"][0]
+        ana_radio.set_value("🔍 Unsupervised Lab").run()
+        [b for b in at.button if "Detect Anomalies" in b.label][0].click().run()
+        [b for b in at.button if "Run K-Means Clustering" in b.label][0].click().run()
+        self.assertFalse(at.exception, f"Unsupervised subview raised: {at.exception}")
 
         ana_radio = [r for r in at.radio if r.label == "Analyze View"][0]
         ana_radio.set_value("📐 Schema & Drift").run()

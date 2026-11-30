@@ -16,6 +16,7 @@ import io
 import os
 import re
 import secrets
+import sqlite3
 from typing import Any
 import zipfile
 
@@ -25,25 +26,34 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 import numpy as np
 import pandas as pd
 from scipy import stats as scipy_stats
+from sklearn.cluster import KMeans
 from sklearn.compose import ColumnTransformer
+from sklearn.decomposition import PCA
 from sklearn.ensemble import (
     GradientBoostingClassifier,
     GradientBoostingRegressor,
+    IsolationForest,
     RandomForestClassifier,
     RandomForestRegressor,
 )
 from sklearn.impute import SimpleImputer
+from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import (
     accuracy_score,
+    average_precision_score,
     classification_report,
     confusion_matrix,
     f1_score,
     mean_absolute_error,
     mean_squared_error,
+    precision_recall_curve,
+    precision_score,
     r2_score,
+    recall_score,
     roc_auc_score,
     roc_curve,
+    silhouette_score,
 )
 from sklearn.model_selection import (
     KFold,
@@ -54,6 +64,7 @@ from sklearn.model_selection import (
 )
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, OneHotEncoder, StandardScaler
+from sklearn.utils.class_weight import compute_sample_weight
 
 try:
     from sqlalchemy import create_engine, text as sql_text
@@ -863,6 +874,24 @@ class DataAnalyzer:
             insights.append(f"Top numeric driver for **`{target}`**: **`{top_d['feature']}`** ($r = {top_d['correlation']:+.2f}$).")
         return insights
 
+    @staticmethod
+    def time_series_summary(
+        df: pd.DataFrame, date_col: str, value_col: str, freq: str = "D", rolling_window: int = 7
+    ) -> pd.DataFrame:
+        """Aggregate a numeric metric by date and compute a rolling mean trend."""
+        if date_col not in df.columns or value_col not in df.columns:
+            return pd.DataFrame()
+        sub = df[[date_col, value_col]].copy()
+        sub[date_col] = pd.to_datetime(sub[date_col], errors="coerce")
+        sub[value_col] = pd.to_numeric(sub[value_col], errors="coerce")
+        sub = sub.dropna()
+        if sub.empty:
+            return pd.DataFrame()
+        grouped = sub.set_index(date_col)[value_col].resample(freq).mean().dropna().reset_index()
+        grouped.columns = ["Date", "Value"]
+        grouped["RollingMean"] = grouped["Value"].rolling(window=max(1, rolling_window), min_periods=1).mean()
+        return grouped
+
 
 # ============================================================
 # 6. DRIFT DETECTOR
@@ -1295,12 +1324,15 @@ class ModelBuilder:
         return ColumnTransformer(transformers=transformers, remainder="drop")
 
     @staticmethod
-    def _candidate_models(task: str, random_state: int) -> dict[str, tuple[Any, dict[str, list[Any]]]]:
+    def _candidate_models(
+        task: str, random_state: int, balance_classes: bool = False
+    ) -> dict[str, tuple[Any, dict[str, list[Any]]]]:
         """Return candidate estimators and RandomizedSearchCV parameter grids."""
+        cw = "balanced" if balance_classes else None
         if task == "classification":
             return {
-                "Logistic Regression": (LogisticRegression(max_iter=1000, random_state=random_state), {"model__C": [0.1, 1.0, 5.0, 10.0]}),
-                "Random Forest": (RandomForestClassifier(n_estimators=120, random_state=random_state, n_jobs=1), {"model__max_depth": [None, 6, 12], "model__min_samples_split": [2, 5, 10]}),
+                "Logistic Regression": (LogisticRegression(max_iter=1000, class_weight=cw, random_state=random_state), {"model__C": [0.1, 1.0, 5.0, 10.0]}),
+                "Random Forest": (RandomForestClassifier(n_estimators=120, class_weight=cw, random_state=random_state, n_jobs=1), {"model__max_depth": [None, 6, 12], "model__min_samples_split": [2, 5, 10]}),
                 "Gradient Boosting": (GradientBoostingClassifier(random_state=random_state), {"model__n_estimators": [80, 120, 160], "model__learning_rate": [0.05, 0.1]}),
             }
         return {
@@ -1308,6 +1340,26 @@ class ModelBuilder:
             "Random Forest": (RandomForestRegressor(n_estimators=120, random_state=random_state, n_jobs=1), {"model__max_depth": [None, 6, 12], "model__min_samples_split": [2, 5, 10]}),
             "Gradient Boosting": (GradientBoostingRegressor(random_state=random_state), {"model__n_estimators": [80, 120, 160], "model__learning_rate": [0.05, 0.1]}),
         }
+
+    @staticmethod
+    def _split_train_test(
+        work_df: pd.DataFrame,
+        X: pd.DataFrame,
+        y: np.ndarray,
+        test_size: float,
+        stratify_arg: np.ndarray | None,
+        time_col: str | None,
+        random_state: int,
+    ) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray, np.ndarray, str]:
+        """Split dataset chronologically by time_col or via stratified random split."""
+        if time_col and time_col in work_df.columns:
+            dt_series = pd.to_datetime(work_df.loc[X.index, time_col], errors="coerce")
+            order = dt_series.argsort(kind="mergesort").to_numpy()
+            split_idx = max(10, min(len(order) - 5, int(round(len(order) * (1.0 - test_size)))))
+            tr_idx, te_idx = order[:split_idx], order[split_idx:]
+            return X.iloc[tr_idx], X.iloc[te_idx], y[tr_idx], y[te_idx], f"chronological ({time_col})"
+        X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=test_size, random_state=random_state, stratify=stratify_arg)
+        return X_tr, X_te, y_tr, y_te, "random_stratified" if stratify_arg is not None else "random"
 
     @staticmethod
     def _make_cv_splitter(task: str, y_train: np.ndarray, cv_folds: int, random_state: int) -> Any:
@@ -1364,27 +1416,48 @@ class ModelBuilder:
         cv_mean: float | None,
         cv_std: float | None,
     ) -> tuple[dict[str, Any], float]:
-        """Calculate classification or regression metrics for a fitted pipeline."""
+        """Calculate classification (including PR AUC) or regression metrics."""
         if task == "classification":
             acc = float(accuracy_score(y_test, preds))
             f1 = float(f1_score(y_test, preds, average="weighted", zero_division=0))
-            roc_auc = None
-            if len(class_names) == 2 and hasattr(pipe, "predict_proba"):
+            roc_auc, pr_auc = None, None
+            if len(class_names) == 2 and hasattr(pipe, "predict_proba") and len(np.unique(y_test)) == 2:
                 try:
-                    roc_auc = round(float(roc_auc_score(y_test, pipe.predict_proba(X_test)[:, 1])), 4)
+                    probs = pipe.predict_proba(X_test)[:, 1]
+                    roc_auc = round(float(roc_auc_score(y_test, probs)), 4)
+                    pr_auc = round(float(average_precision_score(y_test, probs)), 4)
                 except Exception:
-                    roc_auc = None
-            return {"Model": name, "F1 (Weighted)": round(f1, 4), "Accuracy": round(acc, 4), "ROC AUC": roc_auc, "CV Mean": cv_mean, "CV Std": cv_std}, f1
+                    roc_auc, pr_auc = None, None
+            return {"Model": name, "F1 (Weighted)": round(f1, 4), "Accuracy": round(acc, 4), "ROC AUC": roc_auc, "PR AUC": pr_auc, "CV Mean": cv_mean, "CV Std": cv_std}, f1
         r2 = float(r2_score(y_test, preds))
         rmse = float(np.sqrt(mean_squared_error(y_test, preds)))
         mae = float(mean_absolute_error(y_test, preds))
         return {"Model": name, "R2": round(r2, 4), "RMSE": round(rmse, 4), "MAE": round(mae, 4), "CV Mean": cv_mean, "CV Std": cv_std}, r2
 
     @staticmethod
+    def _binary_threshold_analysis(y_test: np.ndarray, probs: np.ndarray) -> dict[str, Any]:
+        """Compute ROC curve, PR curve, and threshold optimization table for binary tasks."""
+        fpr, tpr, _ = roc_curve(y_test, probs)
+        prec, rec, _ = precision_recall_curve(y_test, probs)
+        thresh_rows: list[dict[str, Any]] = []
+        best_th, best_f1 = 0.5, -1.0
+        for th in np.round(np.linspace(0.1, 0.9, 17), 2):
+            p_th = (probs >= th).astype(int)
+            f1_val = float(f1_score(y_test, p_th, zero_division=0))
+            thresh_rows.append({"Threshold": float(th), "Precision": round(float(precision_score(y_test, p_th, zero_division=0)), 4), "Recall": round(float(recall_score(y_test, p_th, zero_division=0)), 4), "F1": round(f1_val, 4)})
+            if f1_val > best_f1:
+                best_f1, best_th = f1_val, float(th)
+        return {
+            "roc_curve": {"fpr": [round(float(v), 4) for v in fpr], "tpr": [round(float(v), 4) for v in tpr], "auc": round(float(roc_auc_score(y_test, probs)), 4)},
+            "pr_curve": {"precision": [round(float(v), 4) for v in prec], "recall": [round(float(v), 4) for v in rec], "pr_auc": round(float(average_precision_score(y_test, probs)), 4)},
+            "threshold_curve": thresh_rows, "optimal_threshold": best_th, "test_probs": [round(float(v), 4) for v in probs], "test_y": [int(v) for v in y_test],
+        }
+
+    @staticmethod
     def _build_evaluation_payload(
         task: str, best_pipe: Pipeline, X_test: pd.DataFrame, y_test: np.ndarray, best_preds: np.ndarray, class_names: list[str]
     ) -> dict[str, Any]:
-        """Build confusion matrix, ROC curve, or residual diagnostics payload."""
+        """Build confusion matrix, ROC/PR/threshold curves, or residual diagnostics payload."""
         if task == "classification":
             labels = list(range(len(class_names)))
             rep = classification_report(y_test, best_preds, labels=labels, target_names=class_names, output_dict=True, zero_division=0)
@@ -1394,15 +1467,9 @@ class ModelBuilder:
                 "per_class": [{"Class": c, "Precision": round(float(rep[c]["precision"]), 4), "Recall": round(float(rep[c]["recall"]), 4), "F1": round(float(rep[c]["f1-score"]), 4), "Support": int(rep[c]["support"])} for c in class_names if c in rep],
             }
             if len(class_names) == 2 and hasattr(best_pipe, "predict_proba") and len(np.unique(y_test)) == 2:
-                probs = best_pipe.predict_proba(X_test)[:, 1]
-                fpr, tpr, _ = roc_curve(y_test, probs)
-                payload["roc_curve"] = {"fpr": [round(float(v), 4) for v in fpr], "tpr": [round(float(v), 4) for v in tpr], "auc": round(float(roc_auc_score(y_test, probs)), 4)}
+                payload.update(ModelBuilder._binary_threshold_analysis(y_test, best_pipe.predict_proba(X_test)[:, 1]))
             return payload
-        return {
-            "actual": [round(float(v), 4) for v in y_test[:250]],
-            "predicted": [round(float(v), 4) for v in best_preds[:250]],
-            "residuals": [round(float(a - p), 4) for a, p in zip(y_test[:250], best_preds[:250])],
-        }
+        return {"actual": [round(float(v), 4) for v in y_test[:250]], "predicted": [round(float(v), 4) for v in best_preds[:250]], "residuals": [round(float(a - p), 4) for a, p in zip(y_test[:250], best_preds[:250])]}
 
     @staticmethod
     def _extract_feature_importance(pipeline: Pipeline, top_n: int = 15) -> list[dict[str, Any]]:
@@ -1447,34 +1514,39 @@ class ModelBuilder:
             raise ValueError("Need at least 20 valid numeric target rows to train models.")
         return X.loc[mask], y_num[mask], [], None
 
+    @staticmethod
+    def compute_permutation_importance(
+        pipeline: Pipeline, X_test: pd.DataFrame, y_test: np.ndarray, task: str, random_state: int = 42, top_n: int = 12
+    ) -> list[dict[str, Any]]:
+        """Compute model-agnostic permutation importance on the held-out test split."""
+        if X_test.empty or X_test.shape[1] == 0:
+            return []
+        scoring = "f1_weighted" if task == "classification" else "r2"
+        try:
+            perm = permutation_importance(pipeline, X_test, y_test, n_repeats=5, random_state=random_state, scoring=scoring, n_jobs=1)
+        except Exception:
+            return []
+        rows = [{"feature": str(col), "importance_mean": round(float(m), 4), "importance_std": round(float(s), 4)} for col, m, s in zip(X_test.columns, perm.importances_mean, perm.importances_std)]
+        rows.sort(key=lambda r: r["importance_mean"], reverse=True)
+        return rows[:top_n]
+
     def _assemble_result(
         self,
-        task: str,
-        target: str,
-        best_name: str,
-        sort_col: str,
-        best_score: float,
-        X: pd.DataFrame,
-        X_train: pd.DataFrame,
-        X_test: pd.DataFrame,
-        y_test: np.ndarray,
-        best_pipe: Pipeline,
-        best_preds: np.ndarray,
-        num_cols: list[str],
-        cat_cols: list[str],
-        dt_sources: list[str],
-        dropped_auto: list[str],
-        leaderboard: list[dict[str, Any]],
-        class_names: list[str],
+        task: str, target: str, best_name: str, sort_col: str, best_score: float,
+        X: pd.DataFrame, X_train: pd.DataFrame, X_test: pd.DataFrame, y_test: np.ndarray,
+        best_pipe: Pipeline, best_preds: np.ndarray, num_cols: list[str], cat_cols: list[str],
+        dt_sources: list[str], dropped_auto: list[str], leaderboard: list[dict[str, Any]],
+        class_names: list[str], split_strategy: str, perm_imp: list[dict[str, Any]],
     ) -> dict[str, Any]:
         """Package trained model leaderboard, evaluation diagnostics, and metadata."""
         return {
             "task": task, "target": target, "best_model_name": best_name, "primary_metric_name": sort_col,
             "primary_metric_value": round(best_score, 4), "train_rows": int(len(X_train)), "test_rows": int(len(X_test)),
-            "feature_count": int(X.shape[1]), "feature_columns": [str(c) for c in X.columns],
+            "split_strategy": split_strategy, "feature_count": int(X.shape[1]), "feature_columns": [str(c) for c in X.columns],
             "numeric_features": [str(c) for c in num_cols], "categorical_features": [str(c) for c in cat_cols],
             "datetime_source_columns": dt_sources, "dropped_auto": dropped_auto, "leaderboard": leaderboard,
             "feature_importance": self._extract_feature_importance(best_pipe),
+            "permutation_importance": perm_imp,
             "evaluation": self._build_evaluation_payload(task, best_pipe, X_test, y_test, best_preds, class_names),
             "label_classes": class_names, "feature_meta": self._build_feature_meta(X, num_cols),
         }
@@ -1487,6 +1559,8 @@ class ModelBuilder:
         exclude_cols: list[str] | None = None,
         cv_folds: int = 5,
         tune: bool = False,
+        time_col: str | None = None,
+        balance_classes: bool = False,
         random_state: int = 42,
     ) -> dict[str, Any]:
         """Train and benchmark candidate models, returning leaderboard and diagnostics."""
@@ -1501,7 +1575,7 @@ class ModelBuilder:
         if X.shape[1] == 0:
             raise ValueError("No usable feature columns remained.")
         X, y, class_names, stratify_arg = self._prepare_target(work_df, target, X, task)
-        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size, random_state=random_state, stratify=stratify_arg)
+        X_train, X_test, y_train, y_test, split_strategy = self._split_train_test(work_df, X, y, test_size, stratify_arg, time_col, random_state)
         if task == "classification" and len(np.unique(y_train)) < 2:
             raise ValueError("Training split contains fewer than 2 target classes; add more samples per class.")
         num_cols = [c for c in X.columns if pd.api.types.is_numeric_dtype(X[c]) or pd.api.types.is_bool_dtype(X[c])]
@@ -1509,7 +1583,7 @@ class ModelBuilder:
         X_train, X_test = self._normalize_frame_dtypes(X_train, num_cols, cat_cols), self._normalize_frame_dtypes(X_test, num_cols, cat_cols)
         preprocessor, cv_splitter = self._build_preprocessor(num_cols, cat_cols), self._make_cv_splitter(task, y_train, cv_folds, random_state)
         leaderboard, best_score, best_name, best_pipe, best_preds = [], -float("inf"), "", None, None
-        for name, (est, grid) in self._candidate_models(task, random_state).items():
+        for name, (est, grid) in self._candidate_models(task, random_state, balance_classes=balance_classes).items():
             fitted, preds, row, primary = self._fit_and_score_candidate(name, Pipeline([("preprocessor", preprocessor), ("model", est)]), grid, X_train, y_train, X_test, y_test, task, class_names, cv_splitter, tune, random_state)
             leaderboard.append(row)
             if primary > best_score:
@@ -1518,10 +1592,40 @@ class ModelBuilder:
         leaderboard.sort(key=lambda r: r[sort_col], reverse=True)
         assert best_pipe is not None and best_preds is not None
         self.best_pipeline = best_pipe
-        self.last_result = self._assemble_result(task, target, best_name, sort_col, best_score, X, X_train, X_test, y_test, best_pipe, best_preds, num_cols, cat_cols, dt_sources, dropped_auto, leaderboard, class_names)
+        perm_imp = self.compute_permutation_importance(best_pipe, X_test, y_test, task, random_state)
+        self.last_result = self._assemble_result(task, target, best_name, sort_col, best_score, X, X_train, X_test, y_test, best_pipe, best_preds, num_cols, cat_cols, dt_sources, dropped_auto, leaderboard, class_names, split_strategy, perm_imp)
         if self.security:
             self.security.log_event("model_train", f"Trained {task} on '{target}'; best={best_name} ({sort_col}={best_score:.4f})")
         return self.last_result
+
+    def explain_single(self, inputs: dict[str, Any], top_n: int = 8) -> list[dict[str, Any]]:
+        """Estimate local feature contributions by comparing against training baseline defaults."""
+        if self.best_pipeline is None or self.last_result is None:
+            return []
+        baseline = {m["name"]: m["default"] for m in self.last_result["feature_meta"]}
+        base_score = self._scalar_score(inputs)
+        rows: list[dict[str, Any]] = []
+        for col, base_val in baseline.items():
+            if col not in inputs:
+                continue
+            perturbed = dict(inputs)
+            perturbed[col] = base_val
+            delta = base_score - self._scalar_score(perturbed)
+            rows.append({"feature": col, "contribution": round(float(delta), 4), "value": str(inputs[col])})
+        rows.sort(key=lambda r: abs(r["contribution"]), reverse=True)
+        return rows[:top_n]
+
+    def _scalar_score(self, inputs: dict[str, Any]) -> float:
+        """Return scalar probability (class 1) or numeric prediction for local explanation."""
+        row_df = self._normalize_frame_dtypes(
+            pd.DataFrame([inputs])[self.last_result["feature_columns"]],
+            self.last_result.get("numeric_features", []),
+            self.last_result.get("categorical_features", []),
+        )
+        if self.last_result["task"] == "classification" and hasattr(self.best_pipeline, "predict_proba"):
+            probs = self.best_pipeline.predict_proba(row_df)[0]
+            return float(probs[1] if len(probs) == 2 else np.max(probs))
+        return float(self.best_pipeline.predict(row_df)[0])
 
     def predict(self, data: dict[str, Any] | pd.DataFrame) -> dict[str, Any] | pd.DataFrame:
         """Predict from either a single feature dictionary or a batch DataFrame."""
@@ -1673,9 +1777,235 @@ class ReportGenerator:
             f"<section><h2>Column Profile</h2>{profile_html}</section>{model_html}</div></body></html>"
         )
 
+    @staticmethod
+    def generate_pipeline_script(
+        dataset_name: str = "dataset.csv",
+        target: str | None = None,
+        cleaning_cfg: dict[str, Any] | None = None,
+        exclude_cols: list[str] | None = None,
+        time_col: str | None = None,
+        balance_classes: bool = False,
+    ) -> str:
+        """Generate a reproducible standalone Python script mirroring the FlowSight workflow."""
+        cfg = cleaning_cfg or {}
+        clean_args = (
+            f"anonymize={cfg.get('anonymize', True)!r}, mask_strategy={cfg.get('mask_strategy', 'partial')!r}, "
+            f"drop_duplicates={cfg.get('drop_duplicates', True)!r}, parse_types={cfg.get('parse_types', True)!r}, "
+            f"normalize_case={cfg.get('normalize_case', 'none')!r}, cap_outliers={cfg.get('handle_outliers', True)!r}, "
+            f"iqr_factor={cfg.get('iqr_factor', 1.5)!r}, missing_numeric={cfg.get('missing_numeric', 'median')!r}, "
+            f"missing_categorical={cfg.get('missing_categorical', 'mode')!r}"
+        )
+        model_block = (
+            f"engine.model(target={target!r}, exclude_cols={exclude_cols or []!r}, "
+            f"time_col={time_col!r}, balance_classes={balance_classes!r})\n"
+            f"print('Best Model:', engine.model_result['best_model_name'], engine.model_result['primary_metric_value'])\n"
+            if target else ""
+        )
+        return (
+            '"""Reproducible FlowSight Data & ML Pipeline."""\n\n'
+            "from autodata import FlowSightEngine\n\n"
+            "engine = FlowSightEngine()\n"
+            f"engine.load({dataset_name!r})\n"
+            f"engine.clean({clean_args})\n"
+            f"engine.analyze(target={target!r})\n"
+            f"{model_block}"
+            "engine.export('flowsight_cleaned.csv')\n"
+        )
+
 
 # ============================================================
-# 11. MAIN ORCHESTRATOR — One-Line Pipeline
+# 11. DATA SCIENCE WORKBENCH MODULES
+# ============================================================
+
+class LeakageAndCollinearityGuard:
+    """Detects target leakage candidates and multicollinearity (VIF) across features."""
+
+    @staticmethod
+    def check_leakage(df: pd.DataFrame, target: str) -> list[dict[str, Any]]:
+        """Flag numeric or categorical columns with suspiciously deterministic target overlap."""
+        if target not in df.columns or df.empty:
+            return []
+        flags: list[dict[str, Any]] = []
+        y = df[target]
+        y_is_num = pd.api.types.is_numeric_dtype(y) and not pd.api.types.is_bool_dtype(y)
+        for col in df.columns:
+            if col == target:
+                continue
+            s = df[col]
+            if y_is_num and pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+                r = s.corr(pd.to_numeric(y, errors="coerce"))
+                if pd.notna(r) and abs(float(r)) >= 0.95:
+                    flags.append({"Column": str(col), "Signal": f"|r| = {abs(float(r)):.3f}", "Severity": "high", "Reason": "Near-linear correlation with target"})
+            elif s.nunique(dropna=True) <= 25 and y.nunique(dropna=True) <= 15:
+                grp = df[[col, target]].dropna().groupby(col)[target].nunique()
+                if not grp.empty and (grp == 1).mean() >= 0.95 and s.nunique(dropna=True) >= 2:
+                    flags.append({"Column": str(col), "Signal": f"{(grp == 1).mean() * 100:.0f}% pure groups", "Severity": "medium", "Reason": "Category nearly determines target"})
+        return flags
+
+    @staticmethod
+    def compute_vif(df: pd.DataFrame, columns: list[str] | None = None) -> list[dict[str, Any]]:
+        """Compute Variance Inflation Factor (VIF) for numeric columns via 1 / (1 - R^2)."""
+        from sklearn.linear_model import LinearRegression
+
+        num_df = df.select_dtypes(include=[np.number]).copy()
+        num_df = num_df[[c for c in (columns or num_df.columns) if c in num_df.columns and not pd.api.types.is_bool_dtype(num_df[c])]]
+        num_df = num_df.loc[:, num_df.nunique(dropna=True) > 1].dropna()
+        if num_df.shape[1] < 2 or len(num_df) < 5:
+            return []
+        X_mat = num_df.to_numpy(dtype=float)
+        rows: list[dict[str, Any]] = []
+        for idx, col in enumerate(num_df.columns):
+            other = np.delete(X_mat, idx, axis=1)
+            r2 = float(LinearRegression().fit(other, X_mat[:, idx]).score(other, X_mat[:, idx]))
+            vif = round(float(min(9999.0, 1.0 / max(1.0 - r2, 1e-4))), 2)
+            rows.append({"Column": str(col), "VIF": vif, "Status": "high" if vif >= 10 else ("moderate" if vif >= 5 else "ok")})
+        rows.sort(key=lambda r: r["VIF"], reverse=True)
+        return rows
+
+
+class HypothesisTester:
+    """Runs statistical significance tests (Welch t-test, Mann-Whitney U, Chi-Square)."""
+
+    @staticmethod
+    def _test_numeric(df: pd.DataFrame, group_col: str, target_col: str, group_a: str | None, group_b: str | None) -> dict[str, Any]:
+        """Compare two groups on a numeric target using Welch's t-test, Mann-Whitney U, and Cohen's d."""
+        sub = df[[group_col, target_col]].dropna()
+        counts = sub[group_col].astype(str).value_counts()
+        if len(counts) < 2:
+            raise ValueError("Need at least 2 groups with non-null target values.")
+        ga = str(group_a) if group_a in counts.index else str(counts.index[0])
+        gb = str(group_b) if (group_b in counts.index and str(group_b) != ga) else str([g for g in counts.index if str(g) != ga][0])
+        a = pd.to_numeric(sub.loc[sub[group_col].astype(str) == ga, target_col], errors="coerce").dropna().to_numpy()
+        b = pd.to_numeric(sub.loc[sub[group_col].astype(str) == gb, target_col], errors="coerce").dropna().to_numpy()
+        if len(a) < 2 or len(b) < 2:
+            raise ValueError("Each compared group needs at least 2 numeric observations.")
+        t_stat, p_welch = scipy_stats.ttest_ind(a, b, equal_var=False)
+        _, p_mw = scipy_stats.mannwhitneyu(a, b, alternative="two-sided")
+        pooled_sd = np.sqrt(((len(a) - 1) * np.var(a, ddof=1) + (len(b) - 1) * np.var(b, ddof=1)) / max(len(a) + len(b) - 2, 1))
+        cohens_d = float((np.mean(a) - np.mean(b)) / (pooled_sd or 1.0))
+        return {
+            "test_type": "Numeric (Welch t-test & Mann-Whitney U)", "group_a": ga, "group_b": gb,
+            "n_a": int(len(a)), "n_b": int(len(b)), "mean_a": round(float(np.mean(a)), 4), "mean_b": round(float(np.mean(b)), 4),
+            "t_stat": round(float(t_stat), 4), "p_value": round(float(p_welch), 6), "mann_whitney_p": round(float(p_mw), 6),
+            "effect_size_name": "Cohen's d", "effect_size": round(cohens_d, 4), "significant": bool(p_welch < 0.05),
+        }
+
+    @staticmethod
+    def _test_categorical(df: pd.DataFrame, group_col: str, target_col: str) -> dict[str, Any]:
+        """Test association between two categorical columns using Chi-Square and Cramer's V."""
+        ct = pd.crosstab(df[group_col].astype(str), df[target_col].astype(str))
+        if ct.shape[0] < 2 or ct.shape[1] < 2:
+            raise ValueError("Contingency table needs at least 2 rows and 2 columns.")
+        chi2, p_val, dof, _ = scipy_stats.chi2_contingency(ct)
+        n = int(ct.to_numpy().sum())
+        cramers_v = float(np.sqrt(chi2 / max(n * (min(ct.shape) - 1), 1)))
+        return {
+            "test_type": "Categorical (Chi-Square)", "chi2": round(float(chi2), 4), "dof": int(dof),
+            "p_value": round(float(p_val), 6), "effect_size_name": "Cramer's V",
+            "effect_size": round(cramers_v, 4), "significant": bool(p_val < 0.05), "contingency": ct,
+        }
+
+    def compare_groups(
+        self, df: pd.DataFrame, group_col: str, target_col: str, group_a: str | None = None, group_b: str | None = None
+    ) -> dict[str, Any]:
+        """Run parametric/non-parametric or Chi-Square hypothesis test based on target type."""
+        if group_col not in df.columns or target_col not in df.columns:
+            raise ValueError("Both group_col and target_col must exist in DataFrame.")
+        s = df[target_col]
+        if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s) and s.nunique(dropna=True) > 5:
+            return self._test_numeric(df, group_col, target_col, group_a, group_b)
+        return self._test_categorical(df, group_col, target_col)
+
+
+class UnsupervisedLab:
+    """Provides Isolation Forest anomaly detection and K-Means segmentation with PCA."""
+
+    @staticmethod
+    def _encode_features(df: pd.DataFrame, max_rows: int = 5000) -> tuple[pd.DataFrame, np.ndarray]:
+        """Preprocess numeric and low-cardinality categorical columns into scaled matrix."""
+        work = df.head(max_rows).copy()
+        num_cols = [c for c in work.columns if pd.api.types.is_numeric_dtype(work[c]) and not pd.api.types.is_bool_dtype(work[c])]
+        cat_cols = [c for c in work.columns if c not in num_cols and 2 <= work[c].nunique(dropna=True) <= 20]
+        if not num_cols and not cat_cols:
+            raise ValueError("No usable numeric or categorical features for unsupervised modeling.")
+        work = ModelBuilder._normalize_frame_dtypes(work, num_cols, cat_cols)
+        prep = ModelBuilder._build_preprocessor(num_cols, cat_cols)
+        return work, prep.fit_transform(work[num_cols + cat_cols])
+
+    def detect_anomalies(self, df: pd.DataFrame, contamination: float = 0.05, random_state: int = 42) -> dict[str, Any]:
+        """Score multivariate anomalies using IsolationForest."""
+        work, X_mat = self._encode_features(df)
+        iso = IsolationForest(contamination=contamination, random_state=random_state, n_jobs=1)
+        preds = iso.fit_predict(X_mat)
+        scores = -iso.decision_function(X_mat)
+        out = work.copy()
+        out["anomaly_score"] = np.round(scores, 4)
+        out["is_anomaly"] = preds == -1
+        anomalies = out[out["is_anomaly"]].sort_values("anomaly_score", ascending=False)
+        return {"total_rows": len(out), "anomaly_count": int(len(anomalies)), "anomaly_pct": round(100.0 * len(anomalies) / max(len(out), 1), 2), "anomalies": anomalies}
+
+    def segment_clusters(self, df: pd.DataFrame, n_clusters: int = 4, random_state: int = 42) -> dict[str, Any]:
+        """Segment records with KMeans, returning silhouette score, PCA 2D coords, and personas."""
+        work, X_mat = self._encode_features(df)
+        k = max(2, min(n_clusters, len(work) - 1))
+        km = KMeans(n_clusters=k, n_init=10, random_state=random_state)
+        labels = km.fit_predict(X_mat)
+        sil = round(float(silhouette_score(X_mat, labels)), 4) if len(set(labels)) > 1 and len(work) > k else 0.0
+        coords = PCA(n_components=min(2, X_mat.shape[1]), random_state=random_state).fit_transform(X_mat)
+        labeled = work.copy()
+        labeled["cluster"] = [f"Cluster {c}" for c in labels]
+        num_cols = [c for c in work.columns if pd.api.types.is_numeric_dtype(work[c]) and not pd.api.types.is_bool_dtype(work[c])]
+        summary = labeled.groupby("cluster")[num_cols[:6]].mean().round(2).reset_index() if num_cols else labeled.groupby("cluster").size().reset_index(name="count")
+        summary["size"] = labeled.groupby("cluster").size().reindex(summary["cluster"]).to_numpy()
+        pca_df = pd.DataFrame({"PC1": coords[:, 0], "PC2": coords[:, 1] if coords.shape[1] > 1 else 0.0, "Cluster": labeled["cluster"]})
+        return {"n_clusters": k, "silhouette": sil, "summary": summary, "pca_df": pca_df, "labeled_df": labeled}
+
+
+class FeatureAndSQLWorkbench:
+    """In-memory SQLite query runner and feature engineering transformer."""
+
+    FORBIDDEN_SQL = re.compile(r"\b(DROP|DELETE|UPDATE|INSERT|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA)\b", re.IGNORECASE)
+
+    def run_sql(self, df: pd.DataFrame, query: str, table_name: str = "data") -> pd.DataFrame:
+        """Execute a read-only SELECT/WITH SQL query against df in an ephemeral :memory: SQLite DB."""
+        q = query.strip().rstrip(";")
+        if not q.lower().startswith(("select", "with")) or self.FORBIDDEN_SQL.search(q):
+            raise ValueError("Only read-only SELECT / WITH queries are permitted.")
+        conn = sqlite3.connect(":memory:")
+        try:
+            df.to_sql(table_name, conn, index=False, if_exists="replace")
+            return pd.read_sql_query(q, conn)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def apply_transform(
+        df: pd.DataFrame, op: str, col_a: str, col_b: str | None = None, new_col: str | None = None, bins: int = 4
+    ) -> pd.DataFrame:
+        """Create an engineered feature via log1p, zscore, ratio, diff, or quantile_bin."""
+        if col_a not in df.columns:
+            raise ValueError(f"Column '{col_a}' not found.")
+        out = df.copy()
+        a = pd.to_numeric(out[col_a], errors="coerce")
+        target_name = (new_col or f"{col_a}_{op}").strip()
+        if op == "log1p":
+            out[target_name] = np.log1p(np.clip(a, 0.0, None))
+        elif op == "zscore":
+            out[target_name] = (a - a.mean()) / (a.std(ddof=0) or 1.0)
+        elif op == "quantile_bin":
+            out[target_name] = pd.qcut(a, q=max(2, bins), duplicates="drop").astype(str)
+        elif op in ("ratio", "diff"):
+            if not col_b or col_b not in df.columns:
+                raise ValueError("Second column col_b required for ratio/diff.")
+            b = pd.to_numeric(out[col_b], errors="coerce")
+            out[target_name] = (a / b.replace(0, np.nan)) if op == "ratio" else (a - b)
+        else:
+            raise ValueError(f"Unsupported transform op: {op}")
+        return out
+
+
+# ============================================================
+# 12. MAIN ORCHESTRATOR — One-Line Pipeline
 # ============================================================
 
 class FlowSightEngine:
@@ -1703,6 +2033,10 @@ class FlowSightEngine:
         self.transfer = DataTransfer(security=self.security)
         self.modeler = ModelBuilder(security=self.security)
         self.reporter = ReportGenerator()
+        self.leakage_guard = LeakageAndCollinearityGuard()
+        self.hypothesis = HypothesisTester()
+        self.unsupervised = UnsupervisedLab()
+        self.workbench = FeatureAndSQLWorkbench()
         self.df: pd.DataFrame | None = None
         self.report: dict[str, Any] | None = None
         self.model_result: dict[str, Any] | None = None
@@ -1815,13 +2149,21 @@ class FlowSightEngine:
         return res
 
     def model(
-        self, target: str, test_size: float = 0.2, exclude_cols: list[str] | None = None, cv_folds: int = 5, tune: bool = False, random_state: int = 42
+        self,
+        target: str,
+        test_size: float = 0.2,
+        exclude_cols: list[str] | None = None,
+        cv_folds: int = 5,
+        tune: bool = False,
+        time_col: str | None = None,
+        balance_classes: bool = False,
+        random_state: int = 42,
     ) -> FlowSightEngine:
         """Train and benchmark AutoML models on the active DataFrame."""
         if self.df is None:
             raise ValueError("No dataset loaded. Call load() first.")
         self.model_result = self.modeler.build(
-            self.df, target=target, test_size=test_size, exclude_cols=exclude_cols, cv_folds=cv_folds, tune=tune, random_state=random_state
+            self.df, target=target, test_size=test_size, exclude_cols=exclude_cols, cv_folds=cv_folds, tune=tune, time_col=time_col, balance_classes=balance_classes, random_state=random_state
         )
         return self
 
