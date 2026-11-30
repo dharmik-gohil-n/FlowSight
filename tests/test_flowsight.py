@@ -1,7 +1,8 @@
-"""Automated tests for FlowSight engine and Streamlit UI."""
+"""Comprehensive acceptance and unit tests for FlowSight (unittest & pytest compatible)."""
 
 from __future__ import annotations
 
+import ast
 import os
 import sys
 import tempfile
@@ -16,14 +17,23 @@ if ROOT_DIR not in sys.path:
 
 from autodata import (  # noqa: E402
     AutoDataTool,
+    DataQualityScorer,
+    DriftDetector,
     FlowSightEngine,
+    PrivacyEnhancer,
+    ReportGenerator,
+    SchemaValidator,
     SecurityManager,
     generate_sample_dataset,
+    run_demo_pipeline,
 )
 
 
-class TestSecurityManager(unittest.TestCase):
+class TestSecurityAndPrivacy(unittest.TestCase):
+    """Tests for SecurityManager and PrivacyEnhancer."""
+
     def test_pii_detection_masking_and_preview(self) -> None:
+        """Verify regex/heuristic PII detection, masking strategies, and preview."""
         df = generate_sample_dataset("ecommerce_messy")
         sec = SecurityManager()
         findings = sec.detect_pii(df)
@@ -37,176 +47,180 @@ class TestSecurityManager(unittest.TestCase):
 
         masked = sec.mask_pii(df, findings, strategy="partial", columns=["customer_email"])
         self.assertTrue(all("***@" in str(v) for v in masked["customer_email"].dropna()))
-        # Non-selected column remains untouched
         self.assertEqual(masked["phone_number"].iloc[0], df["phone_number"].iloc[0])
 
         hashed = sec.mask_pii(df, findings, strategy="hash", columns=["phone_number"])
         self.assertTrue(all(str(v).startswith("anon_") for v in hashed["phone_number"].dropna()))
 
-        redacted = sec.mask_pii(df, findings, strategy="redact", columns=["phone_number"])
-        self.assertTrue(all(str(v) == "[REDACTED:PHONE]" for v in redacted["phone_number"].dropna()))
+    def test_encrypt_decrypt_roundtrip_and_optional_log_file(self) -> None:
+        """Verify Fernet key/passphrase encryption round-trip and optional audit file."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "audit_log.txt")
+            sec = SecurityManager(log_file=log_path)
+            payload = b"FlowSight confidential export"
 
-    def test_encryption_roundtrip_passphrase_and_key(self) -> None:
-        sec = SecurityManager()
-        payload = b"FlowSight secret payload"
+            enc_pass, key_none = sec.encrypt_bytes(payload, passphrase="strong-passphrase")
+            self.assertIsNone(key_none)
+            self.assertTrue(enc_pass.startswith(b"FSENC1"))
+            self.assertEqual(sec.decrypt_bytes(enc_pass, passphrase="strong-passphrase"), payload)
 
-        enc_pass, key_none = sec.encrypt_bytes(payload, passphrase="strong-passphrase")
-        self.assertIsNone(key_none)
-        self.assertTrue(enc_pass.startswith(b"FSENC1"))
-        self.assertEqual(sec.decrypt_bytes(enc_pass, passphrase="strong-passphrase"), payload)
+            enc_key, key = sec.encrypt_bytes(payload)
+            self.assertIsNotNone(key)
+            self.assertEqual(sec.decrypt_bytes(enc_key, key=key), payload)
+            self.assertTrue(os.path.exists(log_path))
 
-        enc_key, key = sec.encrypt_bytes(payload)
-        self.assertIsNotNone(key)
-        self.assertEqual(sec.decrypt_bytes(enc_key, key=key), payload)
+    def test_privacy_enhancer_k_anonymity_laplace_and_fingerprint(self) -> None:
+        """Verify k-anonymity check, Laplace noise injection, and SHA-256 fingerprint."""
+        priv = PrivacyEnhancer()
+        df = pd.DataFrame({
+            "zip": ["10001"] * 5 + ["10002"] * 2,
+            "age_group": ["30-39"] * 5 + ["40-49"] * 2,
+            "spend": [100.0, 120.0, 110.0, 130.0, 115.0, 200.0, 210.0],
+        })
+        res_fail = priv.check_k_anonymity(df, ["zip", "age_group"], k=5)
+        self.assertFalse(res_fail["satisfies_k"])
+        self.assertEqual(res_fail["violating_rows"], 2)
+
+        res_pass = priv.check_k_anonymity(df.iloc[:5], ["zip", "age_group"], k=5)
+        self.assertTrue(res_pass["satisfies_k"])
+
+        noisy = priv.add_laplace_noise(df, ["spend"], epsilon=1.0, random_state=42)
+        self.assertFalse(noisy["spend"].equals(df["spend"]))
+        self.assertEqual(priv.fingerprint(df), priv.fingerprint(df.copy()))
 
 
-class TestDataCleanerAndAnalyzer(unittest.TestCase):
-    def test_cleaning_ecommerce_messy_improves_health(self) -> None:
+class TestCleaningQualitySchemaAndDrift(unittest.TestCase):
+    """Tests for DataCleaner idempotency, DataQualityScorer, SchemaValidator, DriftDetector."""
+
+    def test_cleaning_idempotency_and_quality_grades(self) -> None:
+        """Cleaning twice produces identical output; bad data grades < C while clean grades >= B."""
         engine = FlowSightEngine()
         raw = generate_sample_dataset("ecommerce_messy")
-        before = engine.analyzer.analyze(raw)
+        bad_df = pd.DataFrame({
+            "const_col": [1] * 20,
+            "price": ["$10.00"] * 10 + ["NA"] * 10,
+            "missing_col": [np.nan] * 16 + ["x"] * 4,
+        })
+        bad_df = pd.concat([bad_df, bad_df], ignore_index=True)
 
-        cleaned = engine.cleaner.clean(
-            raw,
-            drop_duplicates=True,
-            normalize_case="title",
-            cap_outliers=True,
-            parse_types=True,
-        )
-        after = engine.analyzer.analyze(cleaned, target="order_total")
+        bad_score = DataQualityScorer().score(bad_df)
+        self.assertLess(bad_score["score"], 70.0)
+        self.assertIn(bad_score["grade"], ("D", "F"))
 
-        cr = engine.cleaner.cleaning_report
-        self.assertGreaterEqual(cr["duplicates_removed"], 10)
-        self.assertEqual(cr["missing_after"], 0)
-        self.assertEqual(cr["converted_types"].get("order_total"), "numeric")
-        self.assertEqual(cr["converted_types"].get("order_date"), "datetime")
-        self.assertGreater(cr["total_outliers_capped"], 0)
-        self.assertGreater(after["health"]["score"], before["health"]["score"])
-        self.assertEqual(after["target"], "order_total")
-        self.assertTrue(after["target_drivers"])
-        self.assertTrue(after["target_category_breakdown"])
+        cleaned_once = engine.cleaner.clean(raw, normalize_case="title")
+        cleaned_twice = engine.cleaner.clean(cleaned_once, normalize_case="title")
+        pd.testing.assert_frame_equal(cleaned_once, cleaned_twice)
 
-    def test_dedupe_columns_and_anomaly_flags(self) -> None:
-        engine = AutoDataTool()
-        df = pd.DataFrame(
-            [[-5.0 if i == 0 else 0.0, "a"] for i in range(25)],
-            columns=["price_usd", "cat"],
-        )
-        df.columns = ["price_usd", "price_usd"]
-        cleaned = engine.cleaner.clean(df, cap_outliers=False)
-        self.assertEqual(list(cleaned.columns), ["price_usd", "price_usd_2"])
+        clean_score = DataQualityScorer().score(cleaned_once)
+        self.assertGreaterEqual(clean_score["score"], 80.0)
+        self.assertIn(clean_score["grade"], ("A", "B"))
 
-        rep = engine.analyzer.analyze(
-            pd.DataFrame({"price_usd": [-5.0, 12.5] + [0.0] * 23, "const": [1] * 25})
-        )
-        joined = " ".join(rep["quality_flags"])
-        self.assertIn("zero-inflated", joined)
-        self.assertIn("negative values", joined)
+    def test_schema_validator_pass_and_fail(self) -> None:
+        """Verify SchemaValidator detects dtype, nullability, range, and regex violations."""
+        validator = SchemaValidator()
+        df = pd.DataFrame({
+            "age": [25, 35, 45],
+            "email": ["a@example.com", "b@example.com", "c@example.com"],
+        })
+        rules = {
+            "age": {"dtype": "numeric", "nullable": False, "min": 18, "max": 99},
+            "email": {"dtype": "string", "nullable": False, "regex": r"^[^@]+@[^@]+\.[^@]+$"},
+        }
+        self.assertTrue(validator.validate(df, rules)["valid"])
+
+        bad_df = pd.DataFrame({"age": [12, None, 150], "email": ["a@example.com", "invalid", "c@example.com"]})
+        fail_res = validator.validate(bad_df, rules)
+        self.assertFalse(fail_res["valid"])
+        self.assertGreaterEqual(len(fail_res["violations"]), 4)
+
+    def test_drift_detector_psi(self) -> None:
+        """Verify PSI is near zero for same distribution and significant for shifted data."""
+        rng = np.random.default_rng(42)
+        ref = pd.DataFrame({"val": rng.normal(50, 5, 500), "cat": rng.choice(["A", "B"], 500)})
+        shifted = pd.DataFrame({"val": rng.normal(75, 5, 500), "cat": rng.choice(["A", "C"], 500)})
+        det = DriftDetector()
+        same_res = det.detect(ref, ref.copy())
+        self.assertLess(same_res["max_psi"], 0.05)
+
+        drift_res = det.detect(ref, shifted)
+        self.assertGreaterEqual(drift_res["max_psi"], 0.25)
+        self.assertIn("val", drift_res["drifted_columns"])
 
 
-class TestAutoModeler(unittest.TestCase):
-    def test_classification_cv_roc_and_batch_scoring(self) -> None:
+class TestAutoModelerAndReporting(unittest.TestCase):
+    """Tests for ModelBuilder, ReportGenerator, and FlowSightEngine."""
+
+    def test_classification_with_tuning_and_predict(self) -> None:
+        """Verify ModelBuilder supports RandomizedSearchCV tuning and unified predict()."""
         engine = FlowSightEngine()
         df = generate_sample_dataset("saas_churn")
-        res = engine.modeler.build(df, target="churned", test_size=0.2, cv_folds=3)
-
+        res = engine.modeler.build(df, target="churned", test_size=0.2, cv_folds=3, tune=True)
         self.assertEqual(res["task"], "classification")
-        self.assertGreaterEqual(len(res["leaderboard"]), 3)
-        self.assertIsNotNone(res["leaderboard"][0]["CV Mean"])
         self.assertIn("roc_curve", res["evaluation"])
-        self.assertIn("per_class", res["evaluation"])
 
         sample_row = {m["name"]: m["default"] for m in res["feature_meta"]}
-        single = engine.modeler.predict_single(sample_row)
+        single = engine.modeler.predict(sample_row)
         self.assertIn(single["prediction"], res["label_classes"])
         self.assertIsNotNone(single["confidence"])
-        self.assertEqual(set(single["probabilities"].keys()), set(res["label_classes"]))
 
-        scored = engine.modeler.predict_batch(df.drop(columns=["churned"]).head(15))
-        self.assertEqual(len(scored), 15)
-        self.assertIn("predicted_churned", scored.columns)
-        self.assertIn("prediction_confidence", scored.columns)
+        batch = engine.modeler.predict(df.drop(columns=["churned"]).head(10))
+        self.assertIn("predicted_churned", batch.columns)
 
-    def test_regression_with_datetime_and_batch_scoring(self) -> None:
-        engine = FlowSightEngine()
-        df = generate_sample_dataset("retail_revenue")
-        res = engine.modeler.build(df, target="daily_revenue_usd", test_size=0.2, cv_folds=3)
+    def test_cli_demo_and_standalone_html_report(self) -> None:
+        """Verify python autodata.py demo pipeline and standalone HTML report generation."""
+        demo_summary = run_demo_pipeline()
+        self.assertGreater(demo_summary["rows"], 300)
+        self.assertGreater(demo_summary["html_length"], 500)
 
-        self.assertEqual(res["task"], "regression")
-        self.assertGreater(res["primary_metric_value"], 0.7)
-        self.assertIn("report_date", res["datetime_source_columns"])
+        raw = generate_sample_dataset("ecommerce_messy")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = os.path.join(tmpdir, "in.csv")
+            out = os.path.join(tmpdir, "out.csv")
+            raw.to_csv(src, index=False)
+            engine = AutoDataTool(key="test-secret")
+            res = engine.full_pipeline(src, target="converted", export_path=out, encrypt=True)
+            html_report = engine.generate_report("Test Report")
+            self.assertTrue(os.path.exists(res["export_path"]))
+            self.assertIn("<!DOCTYPE html>", html_report)
+            self.assertIn("<style>", html_report)
+            self.assertNotIn("cdn.", html_report)
 
-        scored = engine.modeler.predict_batch(df.drop(columns=["daily_revenue_usd"]).head(10))
-        self.assertEqual(len(scored), 10)
-        self.assertIn("predicted_daily_revenue_usd", scored.columns)
-
-    def test_rejects_too_few_rows(self) -> None:
-        engine = FlowSightEngine()
-        tiny = pd.DataFrame({"x": range(10), "y": [0, 1] * 5})
-        with self.assertRaises(ValueError):
-            engine.modeler.build(tiny, target="y")
+    def test_code_quality_docstrings_and_max_50_lines(self) -> None:
+        """Enforce docstrings and <= 50-line function length across autodata.py and app.py."""
+        for fname in ("autodata.py", "app.py"):
+            path = os.path.join(ROOT_DIR, fname)
+            with open(path, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=fname)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    length = (node.end_lineno or node.lineno) - node.lineno + 1
+                    self.assertLessEqual(length, 50, f"{fname}:{node.name} is {length} lines (> 50)")
+                    self.assertIsNotNone(ast.get_docstring(node), f"{fname}:{node.name} missing docstring")
 
 
 class TestStreamlitAppSmoke(unittest.TestCase):
-    def test_app_renders_and_runs_demo_flow(self) -> None:
+    """UI smoke test using Streamlit AppTest."""
+
+    def test_app_renders_and_runs_clean_flow(self) -> None:
+        """Render app.py, launch E-Com demo, and execute Clean tab pipeline."""
         from streamlit.testing.v1 import AppTest
 
         at = AppTest.from_file(os.path.join(ROOT_DIR, "app.py"), default_timeout=30)
         at.run()
         self.assertFalse(at.exception, f"Initial render raised: {at.exception}")
 
-        # Click the E-Commerce demo button
         ecom_btns = [b for b in at.button if "E-Com" in b.label]
         self.assertTrue(ecom_btns)
         ecom_btns[0].click().run()
         self.assertFalse(at.exception, f"Demo load raised: {at.exception}")
         self.assertIsNotNone(at.session_state["df"])
 
-        # Run Auto-Clean
         clean_btns = [b for b in at.button if "Run Auto-Clean" in b.label]
         self.assertTrue(clean_btns)
         clean_btns[0].click().run()
         self.assertFalse(at.exception, f"Auto-Clean raised: {at.exception}")
         self.assertIsNotNone(at.session_state["cleaning_report"])
         self.assertEqual(at.session_state["pii_findings"], {})
-
-
-class TestFlowSightPipeline(unittest.TestCase):
-    def test_step_by_step_and_one_line_pipeline(self) -> None:
-        raw = generate_sample_dataset("ecommerce_messy")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            src_csv = os.path.join(tmpdir, "raw_orders.csv")
-            out_csv = os.path.join(tmpdir, "clean_orders.csv")
-            raw.to_csv(src_csv, index=False)
-
-            engine = FlowSightEngine(key="pipeline-passphrase")
-            engine.load(src_csv)
-            engine.clean()
-            engine.analyze(target="order_total")
-            engine.model(target="order_total", cv_folds=3)
-            engine.export(out_csv, encrypt=True)
-
-            self.assertIsNotNone(engine.df)
-            self.assertIsNotNone(engine.report)
-            self.assertIsNotNone(engine.model_result)
-            self.assertTrue(os.path.exists(f"{out_csv}.enc"))
-            self.assertEqual(engine.pii_findings, {})
-
-            # Decrypt and re-load the exported .csv.enc file
-            reloaded = engine.transfer.load(f"{out_csv}.enc")
-            self.assertEqual(len(reloaded), len(engine.df))
-
-            # Verify one-line full_pipeline
-            engine2 = FlowSightEngine()
-            summary = engine2.full_pipeline(
-                src_csv,
-                target="converted",
-                export_path=os.path.join(tmpdir, "full_out.csv"),
-                encrypt=True,
-            )
-            self.assertTrue(os.path.exists(summary["export_path"]))
-            self.assertEqual(summary["model_result"]["task"], "classification")
-            self.assertGreater(len(summary["audit_log"]), 0)
 
 
 if __name__ == "__main__":

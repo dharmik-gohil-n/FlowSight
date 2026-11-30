@@ -1,8 +1,8 @@
 """
 FlowSight — Streamlit Web Application
 -------------------------------------
-From raw messy tables to governed, insight-rich, model-ready data flows.
-Automated cleaning, PII governance, visual exploration, and leak-free AutoML.
+In-memory automated data cleaning, quality scoring, PII governance,
+schema & drift monitoring, HTML reporting, and leak-free AutoML.
 """
 
 from __future__ import annotations
@@ -20,261 +20,77 @@ import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 from autodata import AutoDataTool, generate_sample_dataset
 
 
-# ---------------------------------------------------------------------------
-# Page Config & Compatibility Helpers
-# ---------------------------------------------------------------------------
-
 st.set_page_config(
-    page_title="FlowSight — Data Flow, Privacy & AutoML Studio",
+    page_title="FlowSight",
     page_icon="🌊",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
-_USE_WIDTH_STRETCH = "width" in inspect.signature(st.button).parameters
 STRETCH: dict[str, Any] = (
-    {"width": "stretch"} if _USE_WIDTH_STRETCH else {"use_container_width": True}
+    {"width": "stretch"} if "width" in inspect.signature(st.button).parameters else {"use_container_width": True}
 )
+
+PRESETS: dict[str, dict[str, Any]] = {
+    "Balanced": {"anonymize": True, "mask_strategy": "partial", "drop_duplicates": True, "parse_types": True, "normalize_case": "title", "handle_outliers": True, "iqr_factor": 1.5, "missing_numeric": "median", "missing_categorical": "mode"},
+    "Strict Privacy": {"anonymize": True, "mask_strategy": "hash", "drop_duplicates": True, "parse_types": True, "normalize_case": "title", "handle_outliers": True, "iqr_factor": 1.5, "missing_numeric": "median", "missing_categorical": "unknown"},
+    "Minimal Touch": {"anonymize": True, "mask_strategy": "partial", "drop_duplicates": True, "parse_types": True, "normalize_case": "none", "handle_outliers": False, "iqr_factor": 2.0, "missing_numeric": "none", "missing_categorical": "none"},
+}
+
+CUSTOM_CSS = """
+<style>
+    .block-container { padding-top: 1.2rem; padding-bottom: 2.2rem; max-width: 1400px; }
+    .hero-banner {
+        background: radial-gradient(circle at 88% 18%, rgba(14,165,233,0.22), transparent 45%),
+                    linear-gradient(135deg, #0B1120 0%, #162033 58%, #0C4A6E 100%);
+        border: 1px solid rgba(56,189,248,0.28); border-radius: 16px;
+        padding: 1.25rem 1.55rem; margin-bottom: 1rem;
+    }
+    .hero-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; }
+    .hero-kicker { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; color: #38BDF8; }
+    .hero-title { font-size: 1.85rem; font-weight: 800; color: #F8FAFC; margin: 0.1rem 0 0.25rem; }
+    .hero-subtitle { color: #CBD5E1; font-size: 0.94rem; margin: 0; }
+    .flow-stepper { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+    .flow-step { padding: 0.25rem 0.7rem; border-radius: 999px; font-size: 0.75rem; font-weight: 600; border: 1px solid rgba(148,163,184,0.28); background: rgba(15,23,42,0.55); color: #94A3B8; }
+    .flow-step-done { border-color: rgba(52,211,153,0.45); background: rgba(16,185,129,0.16); color: #A7F3D0; }
+    .flow-step-active { border-color: rgba(56,189,248,0.55); background: rgba(14,165,233,0.22); color: #E0F2FE; }
+    .fs-card { background: rgba(30,41,59,0.58); border: 1px solid rgba(148,163,184,0.2); border-radius: 14px; padding: 0.95rem 1.05rem; height: 100%; }
+    .fs-card-title { font-size: 0.96rem; font-weight: 700; color: #F8FAFC; margin-bottom: 0.3rem; }
+    .fs-card-body { font-size: 0.85rem; color: #CBD5E1; margin: 0; }
+    .fs-callout { background: rgba(14,165,233,0.1); border-left: 4px solid #38BDF8; border-radius: 10px; padding: 0.75rem 1rem; margin-bottom: 0.9rem; color: #E2E8F0; font-size: 0.9rem; }
+    .fs-gauge { border-radius: 14px; padding: 1rem 1.15rem; text-align: center; border: 1px solid rgba(148,163,184,0.25); background: rgba(15,23,42,0.7); }
+    .fs-health-card { background: rgba(15,23,42,0.65); border: 1px solid rgba(148,163,184,0.18); border-radius: 12px; padding: 0.7rem 0.85rem; }
+    .fs-health-label { font-size: 0.76rem; color: #94A3B8; font-weight: 600; display: flex; justify-content: space-between; margin-bottom: 0.35rem; }
+    .fs-health-track { width: 100%; height: 7px; border-radius: 999px; background: rgba(51,65,85,0.85); overflow: hidden; }
+    .fs-health-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #0EA5E9, #34D399); }
+    div[data-testid="stMetric"] { background-color: rgba(30,41,59,0.65); border: 1px solid rgba(148,163,184,0.2); padding: 0.8rem 1rem; border-radius: 12px; }
+</style>
+"""
 
 
 def alt_field(col_name: str) -> str:
-    """Escape special Vega-Lite field path characters (dots, brackets, colons)."""
+    """Escape Vega-Lite field path characters like dots and brackets."""
     return re.sub(r"([.\[\]:])", r"\\\1", str(col_name))
 
 
 def esc(text: Any) -> str:
-    """HTML-escape dynamic strings before embedding in styled markup."""
+    """HTML-escape text for safe inline rendering."""
     return html.escape(str(text), quote=True)
 
 
-# ---------------------------------------------------------------------------
-# FlowSight Design System (CSS)
-# ---------------------------------------------------------------------------
-
-CUSTOM_CSS = """
-<style>
-    .block-container {
-        padding-top: 1.25rem;
-        padding-bottom: 2.5rem;
-        max-width: 1400px;
-    }
-    /* Hero Banner */
-    .hero-banner {
-        background: radial-gradient(circle at 88% 18%, rgba(14, 165, 233, 0.22), transparent 45%),
-                    linear-gradient(135deg, #0B1120 0%, #162033 58%, #0C4A6E 100%);
-        border: 1px solid rgba(56, 189, 248, 0.28);
-        border-radius: 18px;
-        padding: 1.35rem 1.65rem;
-        margin-bottom: 1rem;
-        box-shadow: 0 12px 32px rgba(2, 6, 23, 0.42);
-    }
-    .hero-top {
-        display: flex;
-        flex-wrap: wrap;
-        justify-content: space-between;
-        align-items: flex-start;
-        gap: 1rem;
-    }
-    .hero-kicker {
-        font-size: 0.72rem;
-        font-weight: 700;
-        letter-spacing: 0.14em;
-        text-transform: uppercase;
-        color: #38BDF8;
-        margin-bottom: 0.2rem;
-    }
-    .hero-title {
-        font-size: 1.9rem;
-        font-weight: 800;
-        color: #F8FAFC;
-        margin: 0 0 0.25rem 0;
-        line-height: 1.15;
-    }
-    .hero-subtitle {
-        color: #CBD5E1;
-        font-size: 0.94rem;
-        margin: 0;
-    }
-    /* 4-Stage Flow Stepper */
-    .flow-stepper {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 0.45rem;
-        align-items: center;
-    }
-    .flow-step {
-        padding: 0.28rem 0.72rem;
-        border-radius: 999px;
-        font-size: 0.75rem;
-        font-weight: 600;
-        border: 1px solid rgba(148, 163, 184, 0.28);
-        background: rgba(15, 23, 42, 0.55);
-        color: #94A3B8;
-    }
-    .flow-step-done {
-        border-color: rgba(52, 211, 153, 0.45);
-        background: rgba(16, 185, 129, 0.16);
-        color: #A7F3D0;
-    }
-    .flow-step-active {
-        border-color: rgba(56, 189, 248, 0.55);
-        background: rgba(14, 165, 233, 0.22);
-        color: #E0F2FE;
-    }
-    /* Status Pills */
-    .badge-row {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 0.5rem;
-        margin-top: 0.9rem;
-    }
-    .status-pill {
-        display: inline-block;
-        padding: 0.24rem 0.72rem;
-        border-radius: 999px;
-        font-size: 0.77rem;
-        font-weight: 600;
-        background: rgba(37, 99, 235, 0.18);
-        border: 1px solid rgba(96, 165, 250, 0.36);
-        color: #BFDBFE;
-    }
-    .status-pill-cyan {
-        background: rgba(14, 165, 233, 0.18);
-        border-color: rgba(56, 189, 248, 0.42);
-        color: #BAE6FD;
-    }
-    .status-pill-green {
-        background: rgba(16, 185, 129, 0.18);
-        border-color: rgba(52, 211, 153, 0.4);
-        color: #A7F3D0;
-    }
-    .status-pill-amber {
-        background: rgba(245, 158, 11, 0.18);
-        border-color: rgba(251, 191, 36, 0.4);
-        color: #FDE68A;
-    }
-    /* Glass Feature & Health Cards */
-    .fs-card {
-        background: rgba(30, 41, 59, 0.58);
-        border: 1px solid rgba(148, 163, 184, 0.2);
-        border-radius: 14px;
-        padding: 1rem 1.1rem;
-        height: 100%;
-    }
-    .fs-card-title {
-        font-size: 0.98rem;
-        font-weight: 700;
-        color: #F8FAFC;
-        margin-bottom: 0.35rem;
-    }
-    .fs-card-body {
-        font-size: 0.86rem;
-        color: #CBD5E1;
-        line-height: 1.45;
-        margin: 0;
-    }
-    .fs-meta-tag {
-        display: inline-block;
-        margin-top: 0.55rem;
-        padding: 0.16rem 0.52rem;
-        border-radius: 6px;
-        font-size: 0.72rem;
-        font-weight: 600;
-        background: rgba(56, 189, 248, 0.14);
-        color: #7DD3FC;
-    }
-    .fs-health-card {
-        background: rgba(15, 23, 42, 0.65);
-        border: 1px solid rgba(148, 163, 184, 0.18);
-        border-radius: 12px;
-        padding: 0.75rem 0.9rem;
-    }
-    .fs-health-label {
-        font-size: 0.76rem;
-        color: #94A3B8;
-        font-weight: 600;
-        display: flex;
-        justify-content: space-between;
-        margin-bottom: 0.4rem;
-    }
-    .fs-health-track {
-        width: 100%;
-        height: 7px;
-        border-radius: 999px;
-        background: rgba(51, 65, 85, 0.85);
-        overflow: hidden;
-    }
-    .fs-health-fill {
-        height: 100%;
-        border-radius: 999px;
-        background: linear-gradient(90deg, #0EA5E9, #34D399);
-    }
-    .fs-callout {
-        background: rgba(14, 165, 233, 0.1);
-        border-left: 4px solid #38BDF8;
-        border-radius: 10px;
-        padding: 0.8rem 1rem;
-        margin-bottom: 0.9rem;
-        color: #E2E8F0;
-        font-size: 0.9rem;
-    }
-    .fs-winner-banner {
-        background: linear-gradient(90deg, rgba(16, 185, 129, 0.16), rgba(14, 165, 233, 0.14));
-        border: 1px solid rgba(52, 211, 153, 0.38);
-        border-radius: 12px;
-        padding: 0.85rem 1.1rem;
-        margin: 0.6rem 0 0.9rem 0;
-        color: #ECFDF5;
-        font-size: 0.95rem;
-    }
-    /* Metric & Tab Styling */
-    div[data-testid="stMetric"] {
-        background-color: rgba(30, 41, 59, 0.65);
-        border: 1px solid rgba(148, 163, 184, 0.2);
-        padding: 0.82rem 1rem;
-        border-radius: 12px;
-    }
-    div[data-baseweb="tab-list"] {
-        gap: 0.4rem;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.18);
-        padding-bottom: 0.35rem;
-    }
-    button[data-baseweb="tab"] {
-        border-radius: 10px !important;
-        padding: 0.45rem 0.9rem !important;
-        font-weight: 600 !important;
-    }
-    button[data-baseweb="tab"][aria-selected="true"] {
-        background-color: rgba(14, 165, 233, 0.16) !important;
-        color: #7DD3FC !important;
-    }
-</style>
-"""
-st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
-
-
-# ---------------------------------------------------------------------------
-# Session State & Data Helpers
-# ---------------------------------------------------------------------------
-
 def init_state() -> None:
+    """Initialize Streamlit session_state keys once."""
     defaults: dict[str, Any] = {
-        "tool": AutoDataTool(),
-        "raw_df": None,
-        "df": None,
-        "dataset_name": None,
-        "file_signature": None,
-        "cleaning_report": None,
-        "pii_findings": None,
-        "report": None,
-        "model_result": None,
-        "health_before": None,
-        "batch_predictions": None,
+        "tool": AutoDataTool(), "raw_df": None, "df": None, "dataset_name": None,
+        "file_signature": None, "cleaning_report": None, "pii_findings": None,
+        "report": None, "model_result": None, "health_before": None,
+        "batch_predictions": None, "schema_report": None, "drift_report": None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -282,6 +98,7 @@ def init_state() -> None:
 
 
 def set_active_dataset(df: pd.DataFrame, name: str, signature: Any) -> None:
+    """Store a newly loaded dataset in session_state and compute initial profile."""
     tool = AutoDataTool()
     st.session_state.tool = tool
     st.session_state.raw_df = df.copy()
@@ -294,26 +111,19 @@ def set_active_dataset(df: pd.DataFrame, name: str, signature: Any) -> None:
     st.session_state.health_before = st.session_state.report["health"]
     st.session_state.model_result = None
     st.session_state.batch_predictions = None
+    st.session_state.schema_report = None
+    st.session_state.drift_report = None
 
 
 def clear_active_dataset() -> None:
-    for key in (
-        "raw_df",
-        "df",
-        "dataset_name",
-        "file_signature",
-        "cleaning_report",
-        "pii_findings",
-        "report",
-        "model_result",
-        "health_before",
-        "batch_predictions",
-    ):
+    """Clear active dataset state to return to onboarding screen."""
+    for key in ("raw_df", "df", "dataset_name", "file_signature", "cleaning_report", "pii_findings", "report", "model_result", "health_before", "batch_predictions", "schema_report", "drift_report"):
         st.session_state[key] = None
     st.session_state.tool = AutoDataTool()
 
 
-def handle_uploaded_file(uploaded_file: Any) -> None:
+def handle_upload(uploaded_file: Any) -> None:
+    """Load an uploaded CSV/Excel/JSON/Parquet file in-memory."""
     if uploaded_file is None:
         return
     sig = (uploaded_file.name, uploaded_file.size)
@@ -327,50 +137,20 @@ def handle_uploaded_file(uploaded_file: Any) -> None:
             st.error(f"Could not read file: {exc}")
 
 
-def run_cleaning_pipeline(
-    df: pd.DataFrame,
-    tool: AutoDataTool,
-    *,
-    anonymize: bool,
-    mask_strategy: str,
-    selected_pii_cols: list[str] | None,
-    drop_duplicates: bool,
-    missing_numeric: str,
-    missing_categorical: str,
-    handle_outliers: bool,
-    iqr_factor: float,
-    parse_types: bool,
-    normalize_case: str,
-) -> None:
-    """Execute cleaning, PII masking, and re-profiling in one cohesive step."""
+def execute_clean_pipeline(df: pd.DataFrame, tool: AutoDataTool, cfg: dict[str, Any], pii_cols: list[str] | None) -> None:
+    """Execute cleaning, PII masking, and re-analysis in session state."""
     cleaned = tool.cleaner.clean(
-        df,
-        drop_duplicates=drop_duplicates,
-        missing_numeric=missing_numeric,
-        missing_categorical=missing_categorical,
-        cap_outliers=handle_outliers,
-        iqr_factor=iqr_factor,
-        parse_types=parse_types,
-        normalize_case=normalize_case,
+        df, drop_duplicates=cfg["drop_duplicates"], missing_numeric=cfg["missing_numeric"],
+        missing_categorical=cfg["missing_categorical"], cap_outliers=cfg["handle_outliers"],
+        iqr_factor=cfg["iqr_factor"], parse_types=cfg["parse_types"], normalize_case=cfg["normalize_case"],
     )
     detected = tool.security.detect_pii(cleaned)
-    target_mask_cols = [
-        c for c in (selected_pii_cols if selected_pii_cols is not None else list(detected.keys()))
-        if c in detected
-    ]
-    if anonymize and target_mask_cols:
-        cleaned = tool.security.mask_pii(
-            cleaned,
-            pii_report=detected,
-            strategy=mask_strategy,
-            columns=target_mask_cols,
-        )
-        st.session_state.pii_findings = {
-            k: v for k, v in detected.items() if k not in target_mask_cols
-        }
+    targets = [c for c in (pii_cols if pii_cols is not None else list(detected.keys())) if c in detected]
+    if cfg["anonymize"] and targets:
+        cleaned = tool.security.mask_pii(cleaned, pii_report=detected, strategy=cfg["mask_strategy"], columns=targets)
+        st.session_state.pii_findings = {k: v for k, v in detected.items() if k not in targets}
     else:
         st.session_state.pii_findings = detected
-
     st.session_state.df = cleaned
     st.session_state.cleaning_report = tool.cleaner.cleaning_report
     st.session_state.report = tool.analyzer.analyze(cleaned)
@@ -378,1338 +158,436 @@ def run_cleaning_pipeline(
     st.session_state.batch_predictions = None
 
 
-def to_excel_bytes(df: pd.DataFrame) -> bytes:
-    if not HAS_OPENPYXL:
-        raise RuntimeError("openpyxl is required for Excel (.xlsx) export.")
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="FlowSight_Data")
-    return buf.getvalue()
+def render_sidebar() -> dict[str, Any]:
+    """Render sidebar controls and return active pipeline configuration dict."""
+    with st.sidebar:
+        st.markdown("## 🌊 FlowSight")
+        st.caption("In-Memory Data Flow · Privacy · AutoML")
+        if st.session_state.df is not None:
+            cur = st.session_state.df
+            st.info(f"**{st.session_state.dataset_name}**\n\n{len(cur):,} rows × {len(cur.columns)} cols")
+            if st.button("↩️ Switch / Clear Dataset", **STRETCH):
+                clear_active_dataset()
+                st.rerun()
+        st.divider()
+        st.subheader("📁 Data Source")
+        handle_upload(st.file_uploader("Upload CSV, Excel, JSON, or Parquet", type=["csv", "xlsx", "xls", "json", "parquet"], key="sidebar_uploader"))
+        _render_sidebar_demos()
+        st.divider()
+        cfg = _render_sidebar_pipeline_controls()
+        _render_sidebar_audit()
+        return cfg
 
 
-init_state()
-
-
-# ---------------------------------------------------------------------------
-# Sidebar Controls
-# ---------------------------------------------------------------------------
-
-PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
-    "Balanced": {
-        "anonymize": True,
-        "mask_strategy": "partial",
-        "drop_duplicates": True,
-        "parse_types": True,
-        "normalize_case": "title",
-        "handle_outliers": True,
-        "iqr_factor": 1.5,
-        "missing_numeric": "median",
-        "missing_categorical": "mode",
-    },
-    "Strict Privacy": {
-        "anonymize": True,
-        "mask_strategy": "hash",
-        "drop_duplicates": True,
-        "parse_types": True,
-        "normalize_case": "title",
-        "handle_outliers": True,
-        "iqr_factor": 1.5,
-        "missing_numeric": "median",
-        "missing_categorical": "unknown",
-    },
-    "Minimal Touch": {
-        "anonymize": True,
-        "mask_strategy": "partial",
-        "drop_duplicates": True,
-        "parse_types": True,
-        "normalize_case": "none",
-        "handle_outliers": False,
-        "iqr_factor": 2.0,
-        "missing_numeric": "none",
-        "missing_categorical": "none",
-    },
-}
-
-with st.sidebar:
-    st.markdown("## 🌊 FlowSight")
-    st.caption("In-Memory Data Flow · Privacy · AutoML")
-
-    if st.session_state.df is not None:
-        cur_df = st.session_state.df
-        st.info(
-            f"**{st.session_state.dataset_name}**\n\n"
-            f"{len(cur_df):,} rows × {len(cur_df.columns)} columns"
-        )
-        if st.button("↩️ Switch / Clear Dataset", **STRETCH):
-            clear_active_dataset()
-            st.rerun()
-
-    st.divider()
-    st.subheader("📁 Data Source")
-    sidebar_uploaded = st.file_uploader(
-        "Upload CSV, Excel, or JSON",
-        type=["csv", "xlsx", "xls", "json"],
-        key="sidebar_uploader",
-        help="Processed strictly in-memory. Never written to disk.",
-    )
-    handle_uploaded_file(sidebar_uploaded)
-
+def _render_sidebar_demos() -> None:
+    """Render sidebar quick-demo launch buttons."""
     st.caption("Quick Demo Datasets:")
     d1, d2 = st.columns(2)
-    with d1:
-        if st.button("🛒 E-Com", **STRETCH):
-            set_active_dataset(
-                generate_sample_dataset("ecommerce_messy"),
-                "ecommerce_messy_demo.csv",
-                ("demo", "ecommerce_messy"),
-            )
-            st.rerun()
-    with d2:
-        if st.button("📉 Churn", **STRETCH):
-            set_active_dataset(
-                generate_sample_dataset("saas_churn"),
-                "saas_churn_demo.csv",
-                ("demo", "saas_churn"),
-            )
-            st.rerun()
+    if d1.button("🛒 E-Com", **STRETCH):
+        set_active_dataset(generate_sample_dataset("ecommerce_messy"), "ecommerce_messy_demo.csv", ("demo", "ecommerce_messy"))
+        st.rerun()
+    if d2.button("📉 Churn", **STRETCH):
+        set_active_dataset(generate_sample_dataset("saas_churn"), "saas_churn_demo.csv", ("demo", "saas_churn"))
+        st.rerun()
     if st.button("🏬 Retail Revenue (Regression)", **STRETCH):
-        set_active_dataset(
-            generate_sample_dataset("retail_revenue"),
-            "retail_revenue_demo.csv",
-            ("demo", "retail_revenue"),
-        )
+        set_active_dataset(generate_sample_dataset("retail_revenue"), "retail_revenue_demo.csv", ("demo", "retail_revenue"))
         st.rerun()
 
-    st.divider()
+
+def _render_sidebar_pipeline_controls() -> dict[str, Any]:
+    """Render cleaning preset and fine-tune controls in sidebar."""
     st.subheader("🧹 Pipeline Profile")
-    preset_name = st.selectbox(
-        "Cleaning & privacy preset",
-        options=list(PRESET_DEFAULTS.keys()),
-        index=0,
-        help="Quickly configure cleaning and PII protection rules.",
-    )
-    preset = PRESET_DEFAULTS[preset_name]
-
-    anonymize = st.checkbox("🔒 Auto-mask detected PII", value=preset["anonymize"])
-    mask_strategy = st.selectbox(
-        "Masking strategy",
-        options=["partial", "hash", "redact"],
-        index=["partial", "hash", "redact"].index(preset["mask_strategy"]),
-        format_func=lambda s: {
-            "partial": "Partial Mask (j***@domain.com)",
-            "hash": "Pseudonymize (SHA-256 hash)",
-            "redact": "Full Redact ([REDACTED])",
-        }[s],
-        disabled=not anonymize,
-    )
-
+    preset_name = st.selectbox("Preset", options=list(PRESETS.keys()), index=0)
+    p = PRESETS[preset_name]
+    anonymize = st.checkbox("🔒 Auto-mask detected PII", value=p["anonymize"])
+    mask_strategy = st.selectbox("Masking strategy", options=["partial", "hash", "redact"], index=["partial", "hash", "redact"].index(p["mask_strategy"]), disabled=not anonymize)
     with st.expander("⚙️ Fine-Tune Pipeline", expanded=False):
-        drop_duplicates = st.checkbox("Remove duplicate rows", value=preset["drop_duplicates"])
-        parse_types = st.checkbox("Auto-parse currencies & dates", value=preset["parse_types"])
-        normalize_case = st.selectbox(
-            "Category text casing",
-            options=["none", "title", "lower"],
-            index=["none", "title", "lower"].index(preset["normalize_case"]),
-            format_func=lambda s: {
-                "none": "Keep original casing",
-                "title": "Title Case (low-cardinality text)",
-                "lower": "lowercase (low-cardinality text)",
-            }[s],
-        )
-        handle_outliers = st.checkbox("Cap numeric outliers (IQR)", value=preset["handle_outliers"])
-        iqr_factor = st.slider(
-            "IQR outlier sensitivity",
-            min_value=1.0,
-            max_value=3.0,
-            value=float(preset["iqr_factor"]),
-            step=0.25,
-            disabled=not handle_outliers,
-        )
-        missing_numeric = st.selectbox(
-            "Numeric missing values",
-            options=["median", "mean", "zero", "none"],
-            index=["median", "mean", "zero", "none"].index(preset["missing_numeric"]),
-        )
-        missing_categorical = st.selectbox(
-            "Categorical missing values",
-            options=["mode", "unknown", "none"],
-            index=["mode", "unknown", "none"].index(preset["missing_categorical"]),
-        )
+        drop_dupes = st.checkbox("Remove duplicate rows", value=p["drop_duplicates"])
+        parse_types = st.checkbox("Auto-parse currencies & dates", value=p["parse_types"])
+        norm_case = st.selectbox("Category casing", options=["none", "title", "lower"], index=["none", "title", "lower"].index(p["normalize_case"]))
+        outliers = st.checkbox("Cap numeric outliers (IQR)", value=p["handle_outliers"])
+        iqr = st.slider("IQR sensitivity", 1.0, 3.0, float(p["iqr_factor"]), 0.25, disabled=not outliers)
+        miss_num = st.selectbox("Numeric missing", options=["median", "mean", "zero", "none"], index=["median", "mean", "zero", "none"].index(p["missing_numeric"]))
+        miss_cat = st.selectbox("Categorical missing", options=["mode", "unknown", "none"], index=["mode", "unknown", "none"].index(p["missing_categorical"]))
+    return {
+        "preset_name": preset_name, "anonymize": anonymize, "mask_strategy": mask_strategy,
+        "drop_duplicates": drop_dupes, "parse_types": parse_types, "normalize_case": norm_case,
+        "handle_outliers": outliers, "iqr_factor": iqr, "missing_numeric": miss_num, "missing_categorical": miss_cat,
+    }
 
+
+def _render_sidebar_audit() -> None:
+    """Render compact session audit log in sidebar."""
     st.divider()
     with st.expander("🔐 Security Audit Log", expanded=False):
         logs = st.session_state.tool.security.audit_log
-        if logs:
-            for entry in reversed(logs[-10:]):
-                st.caption(f"**{entry['action']}** · {entry['timestamp']}\n{entry['details']}")
-        else:
-            st.caption("No events recorded yet.")
+        for entry in reversed(logs[-8:]):
+            st.caption(f"**{entry['action']}** · {entry['timestamp']}\n{entry['details']}")
 
 
-# ---------------------------------------------------------------------------
-# Landing View (Empty State)
-# ---------------------------------------------------------------------------
-
-df: pd.DataFrame | None = st.session_state.df
-tool: AutoDataTool = st.session_state.tool
-
-if df is None:
+def render_landing() -> None:
+    """Render onboarding landing page when no dataset is active."""
     st.markdown(
-        """
-        <div class="hero-banner">
-            <div class="hero-top">
-                <div>
-                    <div class="hero-kicker">FlowSight Studio</div>
-                    <div class="hero-title">🌊 FlowSight</div>
-                    <p class="hero-subtitle">
-                        Turn raw, messy spreadsheets into governed, insight-rich, model-ready data flows —
-                        all strictly in-memory with zero disk persistence.
-                    </p>
-                </div>
-                <div class="flow-stepper">
-                    <span class="flow-step flow-step-active">1. Ingest</span>
-                    <span class="flow-step">2. Clean & Govern</span>
-                    <span class="flow-step">3. Explore</span>
-                    <span class="flow-step">4. Model & Score</span>
-                </div>
-            </div>
-        </div>
-        """,
+        '<div class="hero-banner"><div class="hero-top"><div><div class="hero-kicker">FlowSight Studio</div>'
+        '<div class="hero-title">🌊 FlowSight</div><p class="hero-subtitle">Turn raw spreadsheets into governed, insight-rich, model-ready data flows — strictly in-memory.</p></div>'
+        '<div class="flow-stepper"><span class="flow-step flow-step-active">1. Ingest</span><span class="flow-step">2. Clean</span><span class="flow-step">3. Analyze</span><span class="flow-step">4. Model & Export</span></div></div></div>',
         unsafe_allow_html=True,
     )
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.markdown(
-        '<div class="fs-card"><div class="fs-card-title">🧹 1. Auto-Clean</div>'
-        '<p class="fs-card-body">Standardize messy text, parse currencies & dates, deduplicate rows, impute nulls, and cap IQR outliers.</p></div>',
-        unsafe_allow_html=True,
-    )
-    c2.markdown(
-        '<div class="fs-card"><div class="fs-card-title">🔒 2. PII Governance</div>'
-        '<p class="fs-card-body">Detect emails, phones, SSNs & cards automatically; preview and mask selectively or encrypt exports with Fernet.</p></div>',
-        unsafe_allow_html=True,
-    )
-    c3.markdown(
-        '<div class="fs-card"><div class="fs-card-title">📊 3. Visual Insights</div>'
-        '<p class="fs-card-body">Instant 0–100 Data Health Score, anomaly flags, distribution explorers, and segmented target driver scans.</p></div>',
-        unsafe_allow_html=True,
-    )
-    c4.markdown(
-        '<div class="fs-card"><div class="fs-card-title">🤖 4. Leak-Free AutoML</div>'
-        '<p class="fs-card-body">Benchmark ML models with K-fold CV, inspect ROC/residual diagnostics, and score single rows or batch CSVs.</p></div>',
-        unsafe_allow_html=True,
-    )
-
-    st.markdown("### 📤 Upload Your Dataset")
-    landing_uploaded = st.file_uploader(
-        "Drop a CSV, Excel (.xlsx/.xls), or JSON file to begin",
-        type=["csv", "xlsx", "xls", "json"],
-        key="landing_uploader",
-    )
-    handle_uploaded_file(landing_uploaded)
-
-    st.markdown("### ⚡ Or Explore a Guided Demo Dataset")
-    q1, q2, q3 = st.columns(3)
-    with q1:
-        st.markdown(
-            '<div class="fs-card"><div class="fs-card-title">🛒 Messy E-Commerce</div>'
-            '<p class="fs-card-body">Contains customer emails, phone numbers, <code>$</code> currency strings, mixed casing, nulls, duplicates, and outliers.</p>'
-            '<span class="fs-meta-tag">410 rows · PII + Cleaning Showcase</span></div>',
-            unsafe_allow_html=True,
-        )
-        st.write("")
-        if st.button("Launch E-Commerce Demo", type="primary", key="landing_ecom", **STRETCH):
-            set_active_dataset(
-                generate_sample_dataset("ecommerce_messy"),
-                "ecommerce_messy_demo.csv",
-                ("demo", "ecommerce_messy"),
-            )
-            st.rerun()
-
-    with q2:
-        st.markdown(
-            '<div class="fs-card"><div class="fs-card-title">📉 SaaS Customer Churn</div>'
-            '<p class="fs-card-body">Subscription accounts with tenure, monthly spend, support tickets, active scores, and binary churn outcome.</p>'
-            '<span class="fs-meta-tag">500 rows · Binary Classification</span></div>',
-            unsafe_allow_html=True,
-        )
-        st.write("")
-        if st.button("Launch SaaS Churn Demo", key="landing_churn", **STRETCH):
-            set_active_dataset(
-                generate_sample_dataset("saas_churn"),
-                "saas_churn_demo.csv",
-                ("demo", "saas_churn"),
-            )
-            st.rerun()
-
-    with q3:
-        st.markdown(
-            '<div class="fs-card"><div class="fs-card-title">🏬 Retail Store Revenue</div>'
-            '<p class="fs-card-body">Multi-region store metrics with dates, ad spend, foot traffic, discounts, and daily revenue in USD.</p>'
-            '<span class="fs-meta-tag">450 rows · Regression Forecasting</span></div>',
-            unsafe_allow_html=True,
-        )
-        st.write("")
-        if st.button("Launch Retail Revenue Demo", key="landing_retail", **STRETCH):
-            set_active_dataset(
-                generate_sample_dataset("retail_revenue"),
-                "retail_revenue_demo.csv",
-                ("demo", "retail_revenue"),
-            )
-            st.rerun()
-    st.stop()
-
-
-# ---------------------------------------------------------------------------
-# Active Workspace Header & Flow Stepper
-# ---------------------------------------------------------------------------
-
-report = st.session_state.report or tool.analyzer.analyze(df)
-health = report["health"]
-pii_findings = st.session_state.pii_findings or {}
-clean_done = st.session_state.cleaning_report is not None
-model_done = st.session_state.model_result is not None
-
-health_pill_cls = "status-pill-green" if health["score"] >= 80 else "status-pill-amber"
-pii_pill_cls = "status-pill-amber" if pii_findings else "status-pill-green"
-pii_text = f"PII Flagged: {len(pii_findings)} col(s)" if pii_findings else "PII Governed ✅"
-
-step2_cls = "flow-step-done" if (clean_done and not pii_findings) else "flow-step-active"
-step3_cls = "flow-step-done" if report.get("target") else "flow-step-active"
-step4_cls = "flow-step-done" if model_done else "flow-step"
-
-st.markdown(
-    f"""
-    <div class="hero-banner">
-        <div class="hero-top">
-            <div>
-                <div class="hero-kicker">FlowSight Active Flow</div>
-                <div class="hero-title">🌊 FlowSight Studio</div>
-                <p class="hero-subtitle">Active dataset: <strong>{esc(st.session_state.dataset_name)}</strong></p>
-            </div>
-            <div class="flow-stepper">
-                <span class="flow-step flow-step-done">✓ 1. Ingest</span>
-                <span class="flow-step {step2_cls}">{'✓ ' if clean_done and not pii_findings else ''}2. Clean & Govern</span>
-                <span class="flow-step {step3_cls}">3. Explore</span>
-                <span class="flow-step {step4_cls}">{'✓ ' if model_done else ''}4. Model & Export</span>
-            </div>
-        </div>
-        <div class="badge-row">
-            <span class="status-pill status-pill-cyan">{len(df):,} rows × {len(df.columns)} cols</span>
-            <span class="status-pill {health_pill_cls}">Health: {health['score']}/100 (Grade {health['grade']})</span>
-            <span class="status-pill {pii_pill_cls}">{pii_text}</span>
-            <span class="status-pill">{'Cleaned ✅' if clean_done else 'Raw Data'}</span>
-            <span class="status-pill">{'Model Ready 🤖' if model_done else 'No Model Yet'}</span>
-        </div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
-
-# ---------------------------------------------------------------------------
-# Main Workspace Tabs
-# ---------------------------------------------------------------------------
-
-tab_overview, tab_clean, tab_explore, tab_model, tab_export = st.tabs(
-    [
-        "👀 Overview & Quality",
-        "🧹 Clean & Secure",
-        "📊 Explore & Insights",
-        "🤖 AutoML Studio",
-        "💾 Export & Audit",
+    cols = st.columns(4)
+    cards = [
+        ("🧹 1. Auto-Clean", "Standardize text, infer currencies & dates, deduplicate, impute, and cap IQR outliers."),
+        ("🔒 2. PII & Privacy", "Detect emails, phones, SSNs & cards; mask selectively, check k-anonymity & encrypt exports."),
+        ("📊 3. Analyze & Validate", "Quality grade (A–F), insights, correlation heatmap, schema validation & PSI drift detection."),
+        ("🤖 4. Model & Report", "Benchmark AutoML models with 5-fold CV, tune hyperparameters & export standalone HTML reports."),
     ]
-)
+    for c, (title, body) in zip(cols, cards):
+        c.markdown(f'<div class="fs-card"><div class="fs-card-title">{title}</div><p class="fs-card-body">{body}</p></div>', unsafe_allow_html=True)
+    st.markdown("### 📤 Upload Your Dataset")
+    handle_upload(st.file_uploader("Drop CSV, Excel, JSON, or Parquet", type=["csv", "xlsx", "xls", "json", "parquet"], key="landing_uploader"))
+    st.markdown("### ⚡ Or Launch a Demo Dataset")
+    d1, d2, d3 = st.columns(3)
+    if d1.button("🛒 Messy E-Commerce (PII & Outliers)", type="primary", key="land_ecom", **STRETCH):
+        set_active_dataset(generate_sample_dataset("ecommerce_messy"), "ecommerce_messy_demo.csv", ("demo", "ecommerce_messy"))
+        st.rerun()
+    if d2.button("📉 SaaS Customer Churn (Classification)", key="land_churn", **STRETCH):
+        set_active_dataset(generate_sample_dataset("saas_churn"), "saas_churn_demo.csv", ("demo", "saas_churn"))
+        st.rerun()
+    if d3.button("🏬 Retail Store Revenue (Regression)", key="land_retail", **STRETCH):
+        set_active_dataset(generate_sample_dataset("retail_revenue"), "retail_revenue_demo.csv", ("demo", "retail_revenue"))
+        st.rerun()
 
 
-# ===== TAB 1: OVERVIEW & QUALITY =====
-with tab_overview:
-    summary = report["summary"]
-
-    # Actionable contextual prompt for raw/PII datasets
-    if not clean_done and (pii_findings or summary["missing_cells"] > 0 or summary["duplicates"] > 0):
-        action_l, action_r = st.columns([3.0, 1.2])
-        with action_l:
-            st.markdown(
-                f"""
-                <div class="fs-callout">
-                    <strong>Recommended Next Step:</strong> Detected <strong>{len(pii_findings)}</strong> PII column(s),
-                    <strong>{summary['missing_cells']:,}</strong> missing cells, and
-                    <strong>{summary['duplicates']:,}</strong> duplicate rows.
-                    Run the <strong>{esc(preset_name)}</strong> pipeline now or customize options in <em>Clean &amp; Secure</em>.
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with action_r:
-            if st.button("⚡ Quick Clean & Mask", type="primary", key="quick_clean_btn", **STRETCH):
-                with st.spinner("Running FlowSight pipeline..."):
-                    run_cleaning_pipeline(
-                        df,
-                        tool,
-                        anonymize=anonymize,
-                        mask_strategy=mask_strategy,
-                        selected_pii_cols=None,
-                        drop_duplicates=drop_duplicates,
-                        missing_numeric=missing_numeric,
-                        missing_categorical=missing_categorical,
-                        handle_outliers=handle_outliers,
-                        iqr_factor=iqr_factor,
-                        parse_types=parse_types,
-                        normalize_case=normalize_case,
-                    )
-                st.toast("Dataset cleaned and PII protected!", icon="✅")
-                st.rerun()
-
+def render_active_header(df: pd.DataFrame, report: dict[str, Any], pii: dict[str, Any]) -> None:
+    """Render active FlowSight banner, flow stepper, and top KPI metrics row."""
+    clean_done = st.session_state.cleaning_report is not None
+    model_done = st.session_state.model_result is not None
+    s2 = "flow-step-done" if (clean_done and not pii) else "flow-step-active"
+    s3 = "flow-step-done" if report.get("target") else "flow-step-active"
+    s4 = "flow-step-done" if model_done else "flow-step"
+    st.markdown(
+        f'<div class="hero-banner"><div class="hero-top"><div><div class="hero-kicker">FlowSight Active Flow</div>'
+        f'<div class="hero-title">🌊 FlowSight Studio</div><p class="hero-subtitle">Dataset: <strong>{esc(st.session_state.dataset_name)}</strong></p></div>'
+        f'<div class="flow-stepper"><span class="flow-step flow-step-done">✓ 1. Ingest</span><span class="flow-step {s2}">2. Clean</span>'
+        f'<span class="flow-step {s3}">3. Analyze</span><span class="flow-step {s4}">4. Model & Export</span></div></div></div>',
+        unsafe_allow_html=True,
+    )
+    summary, health = report["summary"], report["health"]
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Rows", f"{summary['rows']:,}")
     m2.metric("Columns", f"{summary['columns']}")
     m3.metric("Missing Cells", f"{summary['missing_cells']:,}", f"{summary['missing_pct']}%", delta_color="inverse")
     m4.metric("Duplicates", f"{summary['duplicates']:,}")
-    m5.metric("Health Score", f"{health['score']}/100", f"Grade {health['grade']}")
-
-    # Visual 4-Pillar Data Health Cards
-    st.markdown("#### 🏥 Data Health Pillars")
-    hp1, hp2, hp3, hp4 = st.columns(4)
-    pillars = [
-        (hp1, "Completeness", health["completeness"], 40.0),
-        (hp2, "Uniqueness", health["uniqueness"], 20.0),
-        (hp3, "Schema Health", health["schema"], 20.0),
-        (hp4, "Stability", health["stability"], 20.0),
-    ]
-    for col_box, label, val, max_pts in pillars:
-        pct = max(0.0, min(100.0, (float(val) / max_pts) * 100.0))
-        col_box.markdown(
-            f"""
-            <div class="fs-health-card">
-                <div class="fs-health-label">
-                    <span>{label}</span>
-                    <span>{val}/{int(max_pts)}</span>
-                </div>
-                <div class="fs-health-track">
-                    <div class="fs-health-fill" style="width: {pct:.1f}%;"></div>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    st.write("")
-    left_col, right_col = st.columns([1.45, 1.0])
-    with left_col:
-        st.subheader("🧬 Column Schema & Quality Profile")
-        profile_df = pd.DataFrame(report["profile"])
-        roles_available = ["All"] + sorted(profile_df["Role"].unique().tolist())
-        role_filter = st.radio(
-            "Filter by inferred role",
-            options=roles_available,
-            horizontal=True,
-            key="overview_role_filter",
-        )
-        filtered_profile = (
-            profile_df if role_filter == "All" else profile_df[profile_df["Role"] == role_filter]
-        )
-        st.dataframe(
-            filtered_profile,
-            **STRETCH,
-            hide_index=True,
-            column_config={
-                "Completeness %": st.column_config.ProgressColumn(
-                    "Completeness %",
-                    min_value=0,
-                    max_value=100,
-                    format="%.1f%%",
-                ),
-            },
-        )
-
-    with right_col:
-        st.subheader("🕳️ Missing Values by Column")
-        miss_series = df.isna().sum()
-        miss_df = miss_series[miss_series > 0].reset_index()
-        miss_df.columns = ["Column", "Missing"]
-        if miss_df.empty:
-            st.success("✅ Zero missing values across all columns!")
-        else:
-            chart = (
-                alt.Chart(miss_df)
-                .mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4, color="#F59E0B")
-                .encode(
-                    x=alt.X("Missing:Q", title="Missing Count"),
-                    y=alt.Y("Column:N", sort="-x", title=None),
-                    tooltip=["Column", "Missing"],
-                )
-                .properties(height=max(180, len(miss_df) * 28))
-            )
-            st.altair_chart(chart, **STRETCH)
-
-    st.subheader("🔎 Interactive Data Preview")
-    f1, f2, f3 = st.columns([1.6, 1.4, 0.8])
-    with f1:
-        search_text = st.text_input("Filter rows containing text", placeholder="Type a keyword to search across columns...")
-    with f2:
-        selected_preview_cols = st.multiselect(
-            "Visible columns (all if empty)",
-            options=df.columns.tolist(),
-            default=[],
-        )
-    with f3:
-        preview_limit = st.selectbox("Rows to show", [50, 100, 250, 500], index=1)
-
-    preview_df = df[selected_preview_cols] if selected_preview_cols else df
-    if search_text.strip():
-        mask = preview_df.astype(str).apply(
-            lambda col: col.str.contains(search_text.strip(), case=False, na=False, regex=False)
-        ).any(axis=1)
-        preview_df = preview_df[mask]
-        st.caption(f"Showing {min(len(preview_df), preview_limit):,} of {len(preview_df):,} matching row(s)")
-
-    st.dataframe(preview_df.head(preview_limit), **STRETCH)
+    m5.metric("Quality Score", f"{health['score']}/100", f"Grade {health['grade']}")
 
 
-# ===== TAB 2: CLEAN & SECURE =====
-with tab_clean:
-    st.subheader("Automated Cleaning & PII Governance")
-
-    pii_desc = f"Mask ({mask_strategy})" if anonymize else "PII Masking Off"
-    outlier_desc = f"Cap Outliers ({iqr_factor}x IQR)" if handle_outliers else "Keep Outliers"
-    st.markdown(
-        f"""
-        <div class="fs-callout">
-            <strong>Active Pipeline ({esc(preset_name)}):</strong>
-            {'Deduplicate' if drop_duplicates else 'Keep Duplicates'} ·
-            {'Parse Currencies & Dates' if parse_types else 'Raw Types'} ·
-            Impute (num: <code>{esc(missing_numeric)}</code>, cat: <code>{esc(missing_categorical)}</code>) ·
-            {esc(outlier_desc)} · {esc(pii_desc)}
-        </div>
-        """,
+def _render_quality_gauge(health: dict[str, Any]) -> None:
+    """Render colored A-F quality gauge and four 25-point dimension progress bars."""
+    grade = str(health.get("grade", "F"))
+    color = "#10B981" if grade in ("A", "B") else ("#F59E0B" if grade == "C" else "#EF4444")
+    g_col, bars_col = st.columns([1.0, 2.6])
+    g_col.markdown(
+        f'<div class="fs-gauge" style="border-color:{color};"><div style="font-size:0.78rem;color:#94A3B8;font-weight:700;">QUALITY GRADE</div>'
+        f'<div style="font-size:2.6rem;font-weight:900;color:{color};line-height:1.1;">{esc(grade)}</div>'
+        f'<div style="font-size:0.95rem;color:#E2E8F0;font-weight:600;">{health["score"]}/100</div></div>',
         unsafe_allow_html=True,
     )
-
-    selected_pii_cols: list[str] = []
-    if pii_findings:
-        selected_pii_cols = st.multiselect(
-            "Select PII columns to mask when Auto-mask is enabled",
-            options=list(pii_findings.keys()),
-            default=list(pii_findings.keys()),
-            disabled=not anonymize,
-        )
-
-    btn_col1, btn_col2, _ = st.columns([1.3, 1.0, 1.9])
-    with btn_col1:
-        run_clean = st.button("🧹 Run Auto-Clean & Security Scan", type="primary", **STRETCH)
-    with btn_col2:
-        reset_raw = st.button("↩️ Reset to Original Data", **STRETCH)
-
-    if reset_raw and st.session_state.raw_df is not None:
-        raw = st.session_state.raw_df.copy()
-        st.session_state.df = raw
-        st.session_state.cleaning_report = None
-        st.session_state.pii_findings = tool.security.detect_pii(raw)
-        st.session_state.report = tool.analyzer.analyze(raw)
-        st.session_state.model_result = None
-        st.session_state.batch_predictions = None
-        st.toast("Restored original uploaded dataset.", icon="↩️")
-        st.rerun()
-
-    if run_clean:
-        with st.status("Running FlowSight pipeline...", expanded=True) as status:
-            st.write("1. Standardizing text, parsing currencies/dates, imputing nulls & capping outliers...")
-            st.write("2. Scanning PII patterns and applying selected masking strategy...")
-            run_cleaning_pipeline(
-                df,
-                tool,
-                anonymize=anonymize,
-                mask_strategy=mask_strategy,
-                selected_pii_cols=selected_pii_cols,
-                drop_duplicates=drop_duplicates,
-                missing_numeric=missing_numeric,
-                missing_categorical=missing_categorical,
-                handle_outliers=handle_outliers,
-                iqr_factor=iqr_factor,
-                parse_types=parse_types,
-                normalize_case=normalize_case,
+    with bars_col:
+        dims = [("Completeness", health.get("completeness", 0)), ("Uniqueness", health.get("uniqueness", 0)), ("Validity", health.get("validity", 0)), ("Consistency", health.get("consistency", 0))]
+        c1, c2 = st.columns(2)
+        for idx, (label, val) in enumerate(dims):
+            pct = max(0.0, min(100.0, (float(val) / 25.0) * 100.0))
+            (c1 if idx % 2 == 0 else c2).markdown(
+                f'<div class="fs-health-card" style="margin-bottom:0.5rem;"><div class="fs-health-label"><span>{label}</span><span>{val}/25</span></div>'
+                f'<div class="fs-health-track"><div class="fs-health-fill" style="width:{pct:.1f}%;"></div></div></div>',
+                unsafe_allow_html=True,
             )
-            st.write("3. Refreshing Data Health Score and analytical profile...")
-            status.update(label="Cleaning & security scan complete!", state="complete", expanded=False)
-        st.rerun()
 
-    # PII Governance Panel
-    st.markdown("#### 🔒 PII Detection & Live Masking Preview")
-    if pii_findings:
-        pii_rows = [
-            {
-                "Column": col,
-                "Detected Type": meta["type"],
-                "Confidence": meta["confidence"].upper(),
-                "Sample Matches": f"{meta['matches']}/{meta['sample_checked']}",
-                "Reason": meta["reason"],
-            }
-            for col, meta in pii_findings.items()
-        ]
-        st.warning(f"Detected {len(pii_rows)} potential PII column(s). Review the live preview below and run Auto-Clean to protect them.")
-        p_left, p_right = st.columns([1.0, 1.2])
-        with p_left:
-            st.dataframe(pd.DataFrame(pii_rows), **STRETCH, hide_index=True)
-        with p_right:
-            if selected_pii_cols:
-                preview_mask_df = tool.security.preview_masking(
-                    df,
-                    pii_findings,
-                    strategy=mask_strategy,
-                    columns=selected_pii_cols,
-                    rows=5,
-                )
-                st.dataframe(preview_mask_df, **STRETCH, hide_index=True)
-            else:
-                st.info("Select at least one PII column above to preview masking.")
+
+def _render_pii_and_privacy_panel(df: pd.DataFrame, tool: AutoDataTool, pii: dict[str, Any], cfg: dict[str, Any]) -> list[str]:
+    """Render PII warnings, live masking preview, and PrivacyEnhancer controls."""
+    selected: list[str] = []
+    st.markdown("#### 🔒 PII Detection & Protection")
+    if pii:
+        selected = st.multiselect("Select PII columns to mask", options=list(pii.keys()), default=list(pii.keys()), disabled=not cfg["anonymize"])
+        pii_rows = [{"Column": c, "Type": m["type"], "Confidence": m["confidence"].upper(), "Matches": f"{m['matches']}/{m['sample_checked']}"} for c, m in pii.items()]
+        st.warning(f"Detected {len(pii_rows)} potential PII column(s). Enable **Auto-mask detected PII** and run Auto-Clean.")
+        l_col, r_col = st.columns([1.0, 1.2])
+        l_col.dataframe(pd.DataFrame(pii_rows), **STRETCH, hide_index=True)
+        if selected:
+            r_col.dataframe(tool.security.preview_masking(df, pii, strategy=cfg["mask_strategy"], columns=selected, rows=5), **STRETCH, hide_index=True)
     else:
         st.success("✅ No unmasked PII detected in the active dataset.")
+    with st.expander("🛡️ Privacy Enhancer (k-Anonymity & SHA-256 Fingerprint)", expanded=False):
+        qis = st.multiselect("Quasi-identifier columns", options=df.columns.tolist(), key="qi_cols")
+        k_val = st.slider("k threshold", 2, 20, 5, key="k_val")
+        if qis:
+            k_res = tool.privacy.check_k_anonymity(df, qis, k=k_val)
+            st.write(f"**Satisfies k={k_val}:** {'Yes ✅' if k_res['satisfies_k'] else 'No ⚠️'} · Min group size: `{k_res['min_group_size']}` · Violating rows: `{k_res['violating_rows']}`")
+        st.caption(f"Dataset SHA-256 Fingerprint: `{tool.privacy.fingerprint(df)[:24]}...`")
+    return selected
 
-    # Cleaning Summary
+
+def render_clean_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, Any], pii: dict[str, Any], cfg: dict[str, Any]) -> None:
+    """Render Clean & Govern tab with quality gauge, PII controls, and data preview."""
+    _render_quality_gauge(report["health"])
+    st.write("")
+    selected_pii = _render_pii_and_privacy_panel(df, tool, pii, cfg)
+    b1, b2, _ = st.columns([1.3, 1.0, 1.9])
+    if b1.button("🧹 Run Auto-Clean & Security Scan", type="primary", **STRETCH):
+        with st.spinner("Running FlowSight clean & privacy pipeline..."):
+            execute_clean_pipeline(df, tool, cfg, selected_pii)
+        st.toast("Cleaning & security scan complete!", icon="✅")
+        st.rerun()
+    if b2.button("↩️ Reset to Original Data", **STRETCH) and st.session_state.raw_df is not None:
+        set_active_dataset(st.session_state.raw_df.copy(), st.session_state.dataset_name, st.session_state.file_signature)
+        st.rerun()
     if st.session_state.cleaning_report:
         cr = st.session_state.cleaning_report
-        st.markdown("#### ✨ Cleaning Impact Summary")
-        before_health = st.session_state.health_before or health
-        c1, c2, c3, c4, c5 = st.columns(5)
-        c1.metric("Rows", f"{cr['final_shape']['rows']:,}", f"-{cr['duplicates_removed']:,} dupes")
-        c2.metric("Missing Cells", f"{cr['missing_after']:,}", f"{cr['missing_after'] - cr['missing_before']:+,}", delta_color="inverse")
-        c3.metric("Types Parsed", f"{len(cr['converted_types'])}")
-        c4.metric("Outliers Capped", f"{cr['total_outliers_capped']:,}")
-        c5.metric("Health Score", f"{health['score']}/100", f"{round(health['score'] - before_health['score'], 1):+.1f}")
-
-        det1, det2 = st.columns(2)
-        with det1:
-            st.markdown("**Type Conversions & Dropped Columns**")
-            if cr["converted_types"]:
-                conv_df = pd.DataFrame(
-                    [{"Column": k, "Inferred Type": v} for k, v in cr["converted_types"].items()]
-                )
-                st.dataframe(conv_df, **STRETCH, hide_index=True)
-            else:
-                st.caption("No type conversions applied.")
-            if cr["dropped_high_missing_columns"]:
-                st.caption(f"Dropped high-missing columns: {', '.join(cr['dropped_high_missing_columns'])}")
-        with det2:
-            st.markdown("**Imputations & Outlier Capping**")
-            imp_rows = [
-                {"Column": k, "Values Imputed": v, "Outliers Capped": cr["outliers_capped_by_column"].get(k, 0)}
-                for k, v in cr["imputed_columns"].items()
-            ]
-            for k, v in cr["outliers_capped_by_column"].items():
-                if k not in cr["imputed_columns"]:
-                    imp_rows.append({"Column": k, "Values Imputed": 0, "Outliers Capped": v})
-            if imp_rows:
-                st.dataframe(pd.DataFrame(imp_rows), **STRETCH, hide_index=True)
-            else:
-                st.caption("No imputations or outlier caps needed.")
+        st.caption(f"Last clean: removed **{cr['duplicates_removed']}** dupes · parsed **{len(cr['converted_types'])}** types · capped **{cr['total_outliers_capped']}** outliers")
+    st.subheader("🔎 Data Preview")
+    q = st.text_input("Filter rows containing text", placeholder="Search across columns...", key="preview_search")
+    prev = df if not q.strip() else df[df.astype(str).apply(lambda c: c.str.contains(q.strip(), case=False, na=False, regex=False)).any(axis=1)]
+    st.dataframe(prev.head(100), **STRETCH)
 
 
-# ===== TAB 3: EXPLORE & INSIGHTS =====
-with tab_explore:
-    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-    numeric_cols = [c for c in numeric_cols if not pd.api.types.is_bool_dtype(df[c])]
-    all_cols = df.columns.tolist()
+def _render_explore_charts(df: pd.DataFrame, numeric_cols: list[str], all_cols: list[str]) -> None:
+    """Render interactive distribution and relationship Altair charts."""
+    c1, c2 = st.columns(2)
+    with c1:
+        st.subheader("📊 Distribution Explorer")
+        d_col = st.selectbox("Column", options=all_cols, key="dist_col")
+        s = df[d_col].dropna()
+        fd = alt_field(d_col)
+        if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+            chart = alt.Chart(pd.DataFrame({d_col: s})).mark_bar(color="#0EA5E9").encode(
+                x=alt.X(f"{fd}:Q", bin=alt.Bin(maxbins=25), title=d_col), y=alt.Y("count()", title="Count")
+            ).properties(height=280)
+            st.altair_chart(chart, **STRETCH)
+        else:
+            vc = s.astype(str).value_counts().head(12).reset_index()
+            vc.columns = [d_col, "Count"]
+            st.altair_chart(alt.Chart(vc).mark_bar(color="#10B981").encode(x="Count:Q", y=alt.Y(f"{fd}:N", sort="-x", title=None)).properties(height=280), **STRETCH)
+    with c2:
+        st.subheader("🔀 Relationship Explorer")
+        if len(all_cols) >= 2:
+            x_ax = st.selectbox("X Axis", options=all_cols, index=0, key="rel_x")
+            y_opts = numeric_cols if numeric_cols else all_cols
+            y_ax = st.selectbox("Y Axis", options=y_opts, index=min(1, len(y_opts) - 1), key="rel_y")
+            if x_ax != y_ax:
+                pdf = df[[x_ax, y_ax]].dropna().head(1200)
+                fx, fy = alt_field(x_ax), alt_field(y_ax)
+                x_num = pd.api.types.is_numeric_dtype(df[x_ax]) and not pd.api.types.is_bool_dtype(df[x_ax])
+                y_num = pd.api.types.is_numeric_dtype(df[y_ax]) and not pd.api.types.is_bool_dtype(df[y_ax])
+                if x_num and y_num:
+                    st.altair_chart(alt.Chart(pdf).mark_circle(size=50, opacity=0.7, color="#38BDF8").encode(x=f"{fx}:Q", y=f"{fy}:Q", tooltip=[fx, fy]).properties(height=280).interactive(), **STRETCH)
+                elif y_num:
+                    agg = pdf.groupby(x_ax, as_index=False)[y_ax].mean().sort_values(y_ax, ascending=False).head(15)
+                    st.altair_chart(alt.Chart(agg).mark_bar(color="#8B5CF6").encode(x=f"{fy}:Q", y=alt.Y(f"{fx}:N", sort="-x")).properties(height=280), **STRETCH)
 
-    explore_view = st.radio(
-        "Explore view",
-        options=["✨ Insights & Target Drivers", "📊 Distributions & Relationships", "🔗 Correlations & Summary"],
-        horizontal=True,
-        label_visibility="collapsed",
-        key="explore_subview",
-    )
 
-    if explore_view == "✨ Insights & Target Drivers":
-        top_left, top_right = st.columns([1.25, 1.0])
-        with top_right:
-            st.subheader("🎯 Target Driver Scan")
-            target_options = ["None"] + numeric_cols
-            current_target = report.get("target")
-            default_idx = target_options.index(current_target) if current_target in target_options else 0
-            target_col = st.selectbox(
-                "Select numeric target (optional)",
-                options=target_options,
-                index=default_idx,
-                key="explore_target",
-            )
-            selected_target = None if target_col == "None" else target_col
-            if selected_target != current_target:
-                report = tool.analyzer.analyze(df, target=selected_target)
+def _render_schema_and_drift(df: pd.DataFrame, tool: AutoDataTool) -> None:
+    """Render SchemaValidator rule checker and PSI DriftDetector view."""
+    s_col, d_col = st.columns(2)
+    with s_col:
+        st.subheader("📐 Schema Validator")
+        val_col = st.selectbox("Column to validate", options=df.columns.tolist(), key="schema_col")
+        exp_dtype = st.selectbox("Expected type", options=["numeric", "string", "boolean", "datetime"], key="schema_dtype")
+        nullable = st.checkbox("Allow nulls", value=True, key="schema_null")
+        if st.button("Validate Column Rule", **STRETCH):
+            st.session_state.schema_report = tool.schema_validator.validate(df, {val_col: {"dtype": exp_dtype, "nullable": nullable}})
+        if st.session_state.schema_report:
+            sr = st.session_state.schema_report
+            st.success("Schema passed ✅") if sr["valid"] else st.error(f"Found {len(sr['violations'])} violation(s): {sr['violations'][0]['message']}")
+    with d_col:
+        st.subheader("🌊 Drift Detector (PSI)")
+        ref_df = st.session_state.raw_df
+        if ref_df is not None and st.button("Compare Active vs Original Raw Data", **STRETCH):
+            st.session_state.drift_report = tool.drift_detector.detect(ref_df, df)
+        if st.session_state.drift_report:
+            dr = st.session_state.drift_report
+            st.caption(f"Max PSI: **{dr['max_psi']:.4f}** · Drifted columns: **{len(dr['drifted_columns'])}**")
+            st.dataframe(pd.DataFrame(dr["columns"]), **STRETCH, hide_index=True)
+
+
+def render_analyze_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, Any]) -> None:
+    """Render Analyze tab with insights, correlation heatmap, schema & drift tools."""
+    num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if not pd.api.types.is_bool_dtype(df[c])]
+    view = st.radio("Analyze View", ["✨ Insights & Correlations", "📊 Distributions & Relationships", "📐 Schema & Drift"], horizontal=True, label_visibility="collapsed")
+    if view == "✨ Insights & Correlations":
+        l_col, r_col = st.columns([1.3, 1.0])
+        with r_col:
+            t_opts = ["None"] + num_cols
+            cur = report.get("target")
+            sel = st.selectbox("Numeric target for driver scan", t_opts, index=t_opts.index(cur) if cur in t_opts else 0, key="ana_target")
+            tgt = None if sel == "None" else sel
+            if tgt != cur:
+                report = tool.analyzer.analyze(df, target=tgt)
                 st.session_state.report = report
-
-        with top_left:
+        with l_col:
             st.subheader("🔍 Automated Insights")
             for item in report["insights"]:
                 st.markdown(f"- {item}")
             if report["quality_flags"]:
                 with st.expander(f"⚠️ {len(report['quality_flags'])} Quality Note(s)", expanded=False):
-                    for flag in report["quality_flags"]:
-                        st.markdown(f"- {flag}")
-
-        active_target = report.get("target")
-        if report.get("target_drivers") and active_target:
-            st.divider()
-            st.subheader(f"🎯 Top Numeric Drivers for `{active_target}`")
-            drv_df = pd.DataFrame(report["target_drivers"])
-            drv_chart = (
-                alt.Chart(drv_df)
-                .mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
-                .encode(
-                    x=alt.X("correlation:Q", scale=alt.Scale(domain=[-1, 1]), title="Pearson Correlation"),
-                    y=alt.Y("feature:N", sort="-x", title=None),
-                    color=alt.condition(
-                        alt.datum.correlation > 0,
-                        alt.value("#10B981"),
-                        alt.value("#EF4444"),
-                    ),
-                    tooltip=["feature", "correlation"],
-                )
-                .properties(height=max(180, len(drv_df) * 28))
-            )
-            st.altair_chart(drv_chart, **STRETCH)
-
-        cat_breakdowns = report.get("target_category_breakdown") or {}
-        if cat_breakdowns and active_target:
-            st.subheader(f"🧩 Segment Breakdown for `{active_target}`")
-            seg_col = st.selectbox("Group by category", options=list(cat_breakdowns.keys()), key="seg_breakdown_col")
-            seg_df = cat_breakdowns[seg_col].copy()
-            seg_df[seg_col] = seg_df[seg_col].astype(str)
-            s_left, s_right = st.columns([1.2, 1.0])
-            with s_left:
-                f_seg = alt_field(seg_col)
-                seg_chart = (
-                    alt.Chart(seg_df)
-                    .mark_bar(color="#0EA5E9", cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
-                    .encode(
-                        x=alt.X("mean:Q", title=f"Mean {active_target}"),
-                        y=alt.Y(f"{f_seg}:N", sort="-x", title=None),
-                        tooltip=[f_seg, "count", alt.Tooltip("mean:Q", format=".2f"), alt.Tooltip("median:Q", format=".2f")],
-                    )
-                    .properties(height=max(180, len(seg_df) * 28))
-                )
-                st.altair_chart(seg_chart, **STRETCH)
-            with s_right:
-                st.dataframe(seg_df.round(2), **STRETCH, hide_index=True)
-
-    elif explore_view == "📊 Distributions & Relationships":
-        exp1, exp2 = st.columns(2)
-        with exp1:
-            st.subheader("📊 Distribution Explorer")
-            dist_col = st.selectbox("Column to inspect", options=all_cols, key="dist_col")
-            if dist_col:
-                s = df[dist_col].dropna()
-                f_dist = alt_field(dist_col)
-                if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
-                    hist_df = pd.DataFrame({dist_col: s})
-                    hist = (
-                        alt.Chart(hist_df)
-                        .mark_bar(color="#0EA5E9", cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
-                        .encode(
-                            x=alt.X(f"{f_dist}:Q", bin=alt.Bin(maxbins=25), title=dist_col),
-                            y=alt.Y("count()", title="Count"),
-                            tooltip=[alt.Tooltip(f"{f_dist}:Q", bin=alt.Bin(maxbins=25)), "count()"],
-                        )
-                        .properties(height=300)
-                    )
-                    st.altair_chart(hist, **STRETCH)
-                    st.caption(
-                        f"Min: {s.min():,.2f} | Median: {s.median():,.2f} | Mean: {s.mean():,.2f} | Max: {s.max():,.2f}"
-                    )
-                else:
-                    vc = s.astype(str).value_counts().head(12).reset_index()
-                    vc.columns = [dist_col, "Count"]
-                    bar = (
-                        alt.Chart(vc)
-                        .mark_bar(color="#10B981", cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
-                        .encode(
-                            x=alt.X("Count:Q"),
-                            y=alt.Y(f"{f_dist}:N", sort="-x", title=None),
-                            tooltip=[f_dist, "Count"],
-                        )
-                        .properties(height=300)
-                    )
-                    st.altair_chart(bar, **STRETCH)
-
-        with exp2:
-            st.subheader("🔀 Relationship Explorer")
-            if len(all_cols) >= 2:
-                rx_col, ry_col, rcolor_col = st.columns(3)
-                with rx_col:
-                    x_axis = st.selectbox("X Axis", options=all_cols, index=0, key="rel_x")
-                with ry_col:
-                    default_y = min(1, len(numeric_cols) - 1) if numeric_cols else 0
-                    y_options = numeric_cols if numeric_cols else all_cols
-                    y_axis = st.selectbox("Y Axis", options=y_options, index=default_y, key="rel_y")
-                with rcolor_col:
-                    cat_options = ["None"] + [c for c in all_cols if df[c].nunique(dropna=True) <= 12]
-                    color_by = st.selectbox("Color", options=cat_options, key="rel_color")
-
-                plot_cols = list(dict.fromkeys([c for c in (x_axis, y_axis, color_by) if c != "None"]))
-                plot_df = df[plot_cols].dropna().head(1500)
-                if x_axis == y_axis:
-                    st.info("Choose two different columns for X and Y to explore their relationship.")
-                elif not plot_df.empty:
-                    fx = alt_field(x_axis)
-                    fy = alt_field(y_axis)
-                    x_is_num = pd.api.types.is_numeric_dtype(df[x_axis]) and not pd.api.types.is_bool_dtype(df[x_axis])
-                    y_is_num = pd.api.types.is_numeric_dtype(df[y_axis]) and not pd.api.types.is_bool_dtype(df[y_axis])
-                    color_enc = alt.Color(f"{alt_field(color_by)}:N") if color_by != "None" else alt.value("#38BDF8")
-
-                    if x_is_num and y_is_num:
-                        show_trend = st.checkbox("Show linear trendline", value=True, key="rel_trend")
-                        scatter = (
-                            alt.Chart(plot_df)
-                            .mark_circle(size=55, opacity=0.7)
-                            .encode(
-                                x=alt.X(f"{fx}:Q"),
-                                y=alt.Y(f"{fy}:Q"),
-                                color=color_enc,
-                                tooltip=[alt_field(c) for c in plot_df.columns],
-                            )
-                            .properties(height=300)
-                        )
-                        if show_trend:
-                            trend = (
-                                alt.Chart(plot_df)
-                                .transform_regression(x_axis, y_axis)
-                                .mark_line(color="#F59E0B", strokeWidth=2.2)
-                                .encode(x=alt.X(f"{fx}:Q"), y=alt.Y(f"{fy}:Q"))
-                            )
-                            rel_chart = (scatter + trend).interactive()
-                        else:
-                            rel_chart = scatter.interactive()
-                    elif y_is_num:
-                        agg_df = (
-                            plot_df.groupby(x_axis, as_index=False)[y_axis]
-                            .mean()
-                            .sort_values(y_axis, ascending=False)
-                            .head(15)
-                        )
-                        rel_chart = (
-                            alt.Chart(agg_df)
-                            .mark_bar(color="#8B5CF6", cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
-                            .encode(
-                                x=alt.X(f"{fy}:Q", title=f"Mean {y_axis}"),
-                                y=alt.Y(f"{fx}:N", sort="-x"),
-                                tooltip=[fx, alt.Tooltip(f"{fy}:Q", format=".2f")],
-                            )
-                            .properties(height=300)
-                        )
-                    else:
-                        ct_df = plot_df.groupby([x_axis, y_axis]).size().reset_index(name="Count").head(50)
-                        rel_chart = (
-                            alt.Chart(ct_df)
-                            .mark_rect()
-                            .encode(
-                                x=alt.X(f"{fx}:N"),
-                                y=alt.Y(f"{fy}:N"),
-                                color=alt.Color("Count:Q", scale=alt.Scale(scheme="blues")),
-                                tooltip=[fx, fy, "Count"],
-                            )
-                            .properties(height=300)
-                        )
-                    st.altair_chart(rel_chart, **STRETCH)
-
-    else:
-        corr_mat = report.get("correlations")
-        if corr_mat is not None and len(corr_mat.columns) >= 2:
+                    for fl in report["quality_flags"]:
+                        st.markdown(f"- {fl}")
+        if report.get("correlations") is not None and len(report["correlations"].columns) >= 2:
             st.subheader("🔗 Correlation Heatmap")
-            corr_long = (
-                corr_mat.round(2)
-                .reset_index()
-                .melt(id_vars="index", var_name="Feature B", value_name="Correlation")
-                .rename(columns={"index": "Feature A"})
-            )
-            base = alt.Chart(corr_long).encode(
-                x=alt.X("Feature B:N", title=None),
-                y=alt.Y("Feature A:N", title=None),
-            )
-            heatmap = base.mark_rect().encode(
-                color=alt.Color("Correlation:Q", scale=alt.Scale(scheme="redblue", domain=[-1, 1])),
-                tooltip=["Feature A", "Feature B", "Correlation"],
-            )
-            labels = base.mark_text(fontSize=11).encode(
-                text=alt.Text("Correlation:Q", format=".2f"),
-                color=alt.condition(
-                    "abs(datum.Correlation) > 0.5",
-                    alt.value("white"),
-                    alt.value("#CBD5E1"),
-                ),
-            )
-            st.altair_chart(
-                (heatmap + labels).properties(height=max(280, len(corr_mat.columns) * 36)),
-                **STRETCH,
-            )
+            st.dataframe(report["correlations"].round(3).style.background_gradient(cmap="RdBu_r", vmin=-1, vmax=1), **STRETCH)
+        if num_cols:
+            st.subheader("📈 Summary Statistics")
+            st.dataframe(df[num_cols].describe().T.round(2), **STRETCH)
+    elif view == "📊 Distributions & Relationships":
+        _render_explore_charts(df, num_cols, df.columns.tolist())
+    else:
+        _render_schema_and_drift(df, tool)
+
+
+def _render_model_diagnostics(res: dict[str, Any]) -> None:
+    """Render confusion matrix, ROC curve, or regression residual plots."""
+    ev = res["evaluation"]
+    if res["task"] == "classification":
+        cm, classes = np.array(ev["confusion_matrix"]), ev["class_names"]
+        cm_df = pd.DataFrame([{"Actual": classes[i], "Predicted": classes[j], "Count": int(cm[i, j])} for i in range(len(classes)) for j in range(len(classes))])
+        base = alt.Chart(cm_df).encode(x="Predicted:N", y="Actual:N")
+        cm_chart = (base.mark_rect().encode(color=alt.Color("Count:Q", scale=alt.Scale(scheme="blues"))) + base.mark_text(fontWeight="bold").encode(text="Count:Q", color=alt.value("#F8FAFC"))).properties(title="Confusion Matrix", height=250)
+        if ev.get("roc_curve"):
+            c1, c2 = st.columns(2)
+            c1.altair_chart(cm_chart, **STRETCH)
+            roc = ev["roc_curve"]
+            roc_chart = alt.Chart(pd.DataFrame({"FPR": roc["fpr"], "TPR": roc["tpr"]})).mark_line(color="#38BDF8", strokeWidth=2.5).encode(x="FPR:Q", y="TPR:Q").properties(title=f"ROC Curve (AUC={roc['auc']:.4f})", height=250)
+            c2.altair_chart(roc_chart, **STRETCH)
         else:
-            st.info("Need at least 2 numeric columns to compute a correlation heatmap.")
+            st.altair_chart(cm_chart, **STRETCH)
+    else:
+        ev_df = pd.DataFrame({"Actual": ev["actual"], "Predicted": ev["predicted"], "Residual": ev["residuals"]})
+        c1, c2 = st.columns(2)
+        c1.altair_chart(alt.Chart(ev_df).mark_circle(size=55, opacity=0.75, color="#38BDF8").encode(x="Actual:Q", y="Predicted:Q").properties(title="Actual vs Predicted", height=250), **STRETCH)
+        c2.altair_chart(alt.Chart(ev_df).mark_bar(color="#10B981").encode(x=alt.X("Residual:Q", bin=alt.Bin(maxbins=20)), y="count()").properties(title="Residuals", height=250), **STRETCH)
 
-        st.subheader("📈 Numeric Summary Statistics")
-        if numeric_cols:
-            st.dataframe(df[numeric_cols].describe().T.round(2), **STRETCH)
-        else:
-            st.info("No numeric columns available for summary statistics.")
+
+def _render_prediction_playground(df: pd.DataFrame, tool: AutoDataTool, res: dict[str, Any]) -> None:
+    """Render What-If single prediction form and batch CSV scoring tool."""
+    st.markdown("#### 🔮 Prediction Playground")
+    mode = st.radio("Mode", ["Single What-If", "Batch CSV Scoring"], horizontal=True, label_visibility="collapsed", key="ml_mode")
+    if mode == "Single What-If":
+        with st.form("what_if_form"):
+            inputs: dict[str, Any] = {}
+            grid = st.columns(3)
+            for idx, m in enumerate(res["feature_meta"][:12]):
+                w = grid[idx % 3]
+                inputs[m["name"]] = w.number_input(m["name"], value=float(m["default"])) if m["kind"] == "numeric" else w.selectbox(m["name"], options=m["options"])
+            for m in res["feature_meta"][12:]:
+                inputs[m["name"]] = m["default"]
+            if st.form_submit_button("Predict Outcome", type="primary"):
+                out = tool.modeler.predict(inputs)
+                conf = f" (confidence: **{out['confidence'] * 100:.1f}%**)" if out["confidence"] is not None else ""
+                st.success(f"Predicted **{res['target']}**: `{out['prediction']}`{conf}")
+    else:
+        b_file = st.file_uploader("Upload CSV to score", type=["csv"], key="batch_csv_up")
+        if b_file is not None:
+            try:
+                scored = tool.modeler.predict(tool.load_file(b_file, b_file.name))
+                st.session_state.batch_predictions = scored
+                st.success(f"Scored {len(scored):,} rows!")
+            except Exception as exc:
+                st.error(f"Batch scoring failed: {exc}")
+        if st.session_state.batch_predictions is not None:
+            st.dataframe(st.session_state.batch_predictions.head(30), **STRETCH)
+            st.download_button("⬇️ Download Predictions CSV", st.session_state.batch_predictions.to_csv(index=False).encode("utf-8"), "flowsight_predictions.csv", "text/csv")
 
 
-# ===== TAB 4: AUTOML STUDIO =====
-with tab_model:
-    st.subheader("🤖 AutoML Model Studio")
-    m_cfg1, m_cfg2, m_cfg3, m_cfg4 = st.columns([1.3, 0.8, 0.8, 1.3])
-    with m_cfg1:
-        ml_target = st.selectbox("🎯 Target column", options=["Select..."] + all_cols)
-    with m_cfg2:
-        test_split = st.slider("Test split %", min_value=10, max_value=40, value=20, step=5) / 100.0
-    with m_cfg3:
-        cv_folds = st.selectbox("CV folds", options=[5, 3, 0], index=0, format_func=lambda f: "Off" if f == 0 else f"{f}-Fold")
-    with m_cfg4:
-        exclude_candidates = [c for c in all_cols if c != ml_target]
-        exclude_cols = st.multiselect("Exclude columns", options=exclude_candidates)
-
-    if ml_target != "Select...":
-        inferred = tool.modeler._infer_task(df[ml_target].dropna())
-        st.caption(f"Detected problem type: **{inferred.title()}** · Leak-free `ColumnTransformer` preprocessing + cross-validation")
-
-        if st.button("🚀 Train & Compare Models", type="primary"):
-            with st.spinner("Training & benchmarking models..."):
-                try:
-                    res = tool.modeler.build(
-                        df,
-                        target=ml_target,
-                        test_size=test_split,
-                        exclude_cols=exclude_cols,
-                        cv_folds=cv_folds,
-                    )
-                    st.session_state.model_result = res
-                    st.session_state.batch_predictions = None
-                    st.toast(f"Best model: {res['best_model_name']}", icon="🏆")
-                except Exception as exc:
-                    st.error(f"Training failed: {exc}")
-
+def render_model_tab(df: pd.DataFrame, tool: AutoDataTool) -> None:
+    """Render AutoML Model Studio tab."""
+    all_cols = df.columns.tolist()
+    c1, c2, c3, c4 = st.columns([1.3, 0.8, 0.7, 1.2])
+    target = c1.selectbox("🎯 Target column", ["Select..."] + all_cols)
+    split = c2.slider("Test %", 10, 40, 20, 5) / 100.0
+    tune = c3.checkbox("Tune (CV)", value=False, help="Run RandomizedSearchCV hyperparameter tuning.")
+    excl = c4.multiselect("Exclude", [c for c in all_cols if c != target])
+    if target != "Select..." and st.button("🚀 Train & Compare Models", type="primary"):
+        with st.spinner("Training & cross-validating models..."):
+            try:
+                st.session_state.model_result = tool.modeler.build(df, target=target, test_size=split, exclude_cols=excl, tune=tune)
+                st.toast(f"Best: {st.session_state.model_result['best_model_name']}", icon="🏆")
+            except Exception as exc:
+                st.error(f"Training failed: {exc}")
     res = st.session_state.model_result
     if res:
-        st.markdown(
-            f"""
-            <div class="fs-winner-banner">
-                🏆 <strong>Winning Pipeline:</strong> {esc(res['best_model_name'])} ·
-                <strong>{esc(res['primary_metric_name'])} = {res['primary_metric_value']:.4f}</strong> ·
-                Task: <strong>{esc(res['task'].title())}</strong> predicting <code>{esc(res['target'])}</code>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Best Model", res["best_model_name"])
-        k2.metric(res["primary_metric_name"], f"{res['primary_metric_value']:.4f}")
-        k3.metric("Train / Test Rows", f"{res['train_rows']:,} / {res['test_rows']:,}")
-        k4.metric("Usable Features", f"{res['feature_count']}")
-
-        if res["dropped_auto"]:
-            st.caption(f"Auto-handled columns: {', '.join(res['dropped_auto'])}")
-
-        lb_col, imp_col = st.columns(2)
-        with lb_col:
-            st.markdown("#### 🏆 Model Leaderboard")
-            lb_df = pd.DataFrame(res["leaderboard"])
-            metric_col = res["primary_metric_name"]
-            st.dataframe(
-                lb_df,
-                **STRETCH,
-                hide_index=True,
-                column_config={
-                    metric_col: st.column_config.ProgressColumn(
-                        metric_col,
-                        min_value=0.0,
-                        max_value=1.0,
-                        format="%.4f",
-                    ),
-                },
-            )
-
-        with imp_col:
-            st.markdown("#### ⚡ Top Feature Drivers")
-            if res["feature_importance"]:
-                imp_df = pd.DataFrame(res["feature_importance"])
-                imp_chart = (
-                    alt.Chart(imp_df)
-                    .mark_bar(color="#0EA5E9", cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
-                    .encode(
-                        x=alt.X("importance:Q", title="Relative Importance"),
-                        y=alt.Y("feature:N", sort="-x", title=None),
-                        tooltip=["feature", alt.Tooltip("importance:Q", format=".3f")],
-                    )
-                    .properties(height=max(200, len(imp_df) * 24))
-                )
-                st.altair_chart(imp_chart, **STRETCH)
-            else:
-                st.info("Feature importance not available for this estimator.")
-
-        # Evaluation diagnostics
-        st.markdown("#### 📐 Test Set Diagnostics")
-        ev = res["evaluation"]
-        if res["task"] == "classification":
-            cm = np.array(ev["confusion_matrix"])
-            classes = ev["class_names"]
-            cm_rows = [
-                {"Actual": classes[i], "Predicted": classes[j], "Count": int(cm[i, j])}
-                for i in range(len(classes))
-                for j in range(len(classes))
-            ]
-            cm_df = pd.DataFrame(cm_rows)
-            cm_base = alt.Chart(cm_df).encode(
-                x=alt.X("Predicted:N"),
-                y=alt.Y("Actual:N"),
-            )
-            cm_heat = cm_base.mark_rect().encode(
-                color=alt.Color("Count:Q", scale=alt.Scale(scheme="blues")),
-                tooltip=["Actual", "Predicted", "Count"],
-            )
-            cm_text = cm_base.mark_text(fontSize=13, fontWeight="bold").encode(
-                text="Count:Q",
-                color=alt.value("#F8FAFC"),
-            )
-
-            if ev.get("roc_curve"):
-                diag_l, diag_r = st.columns(2)
-                with diag_l:
-                    st.altair_chart((cm_heat + cm_text).properties(title="Confusion Matrix", height=280), **STRETCH)
-                with diag_r:
-                    roc = ev["roc_curve"]
-                    roc_df = pd.DataFrame({"FPR": roc["fpr"], "TPR": roc["tpr"]})
-                    roc_line = (
-                        alt.Chart(roc_df)
-                        .mark_line(color="#38BDF8", strokeWidth=2.5)
-                        .encode(
-                            x=alt.X("FPR:Q", title="False Positive Rate", scale=alt.Scale(domain=[0, 1])),
-                            y=alt.Y("TPR:Q", title="True Positive Rate", scale=alt.Scale(domain=[0, 1])),
-                            tooltip=["FPR", "TPR"],
-                        )
-                    )
-                    diag_ref = (
-                        alt.Chart(pd.DataFrame({"x": [0, 1], "y": [0, 1]}))
-                        .mark_line(strokeDash=[5, 5], color="#64748B")
-                        .encode(x="x:Q", y="y:Q")
-                    )
-                    st.altair_chart(
-                        (roc_line + diag_ref).properties(title=f"ROC Curve (AUC = {roc['auc']:.4f})", height=280),
-                        **STRETCH,
-                    )
-            else:
-                st.altair_chart((cm_heat + cm_text).properties(title="Confusion Matrix", height=280), **STRETCH)
-
-            if ev.get("per_class"):
-                with st.expander("📋 Per-Class Precision, Recall & F1", expanded=False):
-                    st.dataframe(pd.DataFrame(ev["per_class"]), **STRETCH, hide_index=True)
-        else:
-            eval_df = pd.DataFrame(
-                {
-                    "Actual": ev["actual"],
-                    "Predicted": ev["predicted"],
-                    "Residual": ev["residuals"],
-                }
-            )
-            diag1, diag2 = st.columns(2)
-            with diag1:
-                min_val = float(min(eval_df["Actual"].min(), eval_df["Predicted"].min()))
-                max_val = float(max(eval_df["Actual"].max(), eval_df["Predicted"].max()))
-                scatter = (
-                    alt.Chart(eval_df)
-                    .mark_circle(size=55, opacity=0.75, color="#38BDF8")
-                    .encode(
-                        x=alt.X("Actual:Q"),
-                        y=alt.Y("Predicted:Q"),
-                        tooltip=["Actual", "Predicted", "Residual"],
-                    )
-                )
-                ideal_line = (
-                    alt.Chart(pd.DataFrame({"x": [min_val, max_val], "y": [min_val, max_val]}))
-                    .mark_line(strokeDash=[5, 5], color="#F59E0B")
-                    .encode(x="x:Q", y="y:Q")
-                )
-                st.altair_chart(
-                    (scatter + ideal_line).properties(title="Actual vs Predicted (Dashed = Ideal)", height=260),
-                    **STRETCH,
-                )
-            with diag2:
-                res_hist = (
-                    alt.Chart(eval_df)
-                    .mark_bar(color="#10B981")
-                    .encode(
-                        x=alt.X("Residual:Q", bin=alt.Bin(maxbins=20)),
-                        y=alt.Y("count()", title="Count"),
-                    )
-                    .properties(title="Residual Distribution", height=260)
-                )
-                st.altair_chart(res_hist, **STRETCH)
-
-        # Prediction Playground
-        st.markdown("#### 🔮 Prediction Playground")
-        pred_mode = st.radio(
-            "Prediction mode",
-            options=["Single What-If Scenario", "Batch CSV Scoring"],
-            horizontal=True,
-            label_visibility="collapsed",
-            key="ml_pred_mode",
-        )
-
-        if pred_mode == "Single What-If Scenario":
-            if len(res["feature_meta"]) > 12:
-                st.caption("Showing top 12 feature controls; remaining features default to training medians/modes.")
-            with st.form("what_if_form"):
-                input_vals: dict[str, Any] = {}
-                cols_grid = st.columns(3)
-                for idx, meta in enumerate(res["feature_meta"][:12]):
-                    col_widget = cols_grid[idx % 3]
-                    fname = meta["name"]
-                    if meta["kind"] == "numeric":
-                        input_vals[fname] = col_widget.number_input(
-                            fname,
-                            value=float(meta["default"]),
-                        )
-                    else:
-                        input_vals[fname] = col_widget.selectbox(
-                            fname,
-                            options=meta["options"],
-                            index=0,
-                        )
-                for meta in res["feature_meta"][12:]:
-                    input_vals[meta["name"]] = meta["default"]
-
-                submitted = st.form_submit_button("Predict Outcome", type="primary")
-                if submitted:
-                    pred_out = tool.modeler.predict_single(input_vals)
-                    msg = f"Predicted **{res['target']}**: `{pred_out['prediction']}`"
-                    if pred_out["confidence"] is not None:
-                        msg += f" (confidence: **{pred_out['confidence'] * 100:.1f}%**)"
-                    st.success(msg)
-
-                    probs = pred_out.get("probabilities") or {}
-                    if probs:
-                        prob_df = pd.DataFrame(
-                            [{"Class": k, "Probability": v} for k, v in probs.items()]
-                        )
-                        prob_chart = (
-                            alt.Chart(prob_df)
-                            .mark_bar(color="#0EA5E9", cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
-                            .encode(
-                                x=alt.X("Probability:Q", scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(format="%")),
-                                y=alt.Y("Class:N", sort="-x", title=None),
-                                tooltip=["Class", alt.Tooltip("Probability:Q", format=".1%")],
-                            )
-                            .properties(height=max(110, len(prob_df) * 34), title="Class Probabilities")
-                        )
-                        st.altair_chart(prob_chart, **STRETCH)
-
-        else:
-            tpl_cols = [c for c in df.columns if c != res["target"]]
-            tpl_csv = df[tpl_cols].head(5).to_csv(index=False).encode("utf-8")
-            t_col1, t_col2 = st.columns([2.2, 1.0])
-            with t_col1:
-                st.caption(
-                    f"Upload a CSV containing the model's input schema (`{', '.join(res['feature_columns'][:6])}`"
-                    f"{'...' if len(res['feature_columns']) > 6 else ''})."
-                )
-            with t_col2:
-                st.download_button(
-                    "📄 Download Sample Template CSV",
-                    data=tpl_csv,
-                    file_name="flowsight_scoring_template.csv",
-                    mime="text/csv",
-                    **STRETCH,
-                )
-
-            batch_file = st.file_uploader("Upload CSV to score", type=["csv"], key="batch_csv_uploader")
-            if batch_file is not None:
-                try:
-                    batch_in = tool.load_file(batch_file, batch_file.name)
-                    scored_df = tool.modeler.predict_batch(batch_in)
-                    st.session_state.batch_predictions = scored_df
-                    st.success(f"Scored {len(scored_df):,} rows successfully!")
-                except Exception as exc:
-                    st.error(f"Batch scoring failed: {exc}")
-
-            if st.session_state.batch_predictions is not None:
-                scored_out = st.session_state.batch_predictions
-                st.dataframe(scored_out.head(50), **STRETCH)
-                st.download_button(
-                    "⬇️ Download Batch Predictions (CSV)",
-                    data=scored_out.to_csv(index=False).encode("utf-8"),
-                    file_name="flowsight_batch_predictions.csv",
-                    mime="text/csv",
-                )
+        st.success(f"🏆 Best Model: **{res['best_model_name']}** ({res['primary_metric_name']} = **{res['primary_metric_value']:.4f}**)")
+        l_col, r_col = st.columns(2)
+        l_col.dataframe(pd.DataFrame(res["leaderboard"]), **STRETCH, hide_index=True)
+        if res["feature_importance"]:
+            r_col.altair_chart(alt.Chart(pd.DataFrame(res["feature_importance"])).mark_bar(color="#0EA5E9").encode(x="importance:Q", y=alt.Y("feature:N", sort="-x", title=None)).properties(height=230), **STRETCH)
+        _render_model_diagnostics(res)
+        _render_prediction_playground(df, tool, res)
 
 
-# ===== TAB 5: EXPORT & AUDIT =====
-with tab_export:
-    st.subheader("💾 Export Data, Reports & Trained Models")
-    encrypt_enabled = st.checkbox("🔐 Encrypt exported files (Fernet AES-128-CBC + HMAC)", value=False)
-    passphrase = ""
-    session_key: bytes | None = None
+def render_export_tab(df: pd.DataFrame, tool: AutoDataTool, report: dict[str, Any]) -> None:
+    """Render Export & Audit tab with CSV/JSON/HTML/Model downloads and encryption."""
+    encrypt_on = st.checkbox("🔐 Encrypt exported files (Fernet)", value=False)
+    passphrase = st.text_input("Optional passphrase (uses session key if blank)", type="password") if encrypt_on else ""
+    if encrypt_on and not passphrase:
+        st.download_button("🔑 Download Session Key (secret.key)", tool.security.key, "secret.key", "application/octet-stream")
 
-    if encrypt_enabled:
-        st.markdown(
-            '<div class="fs-callout">🔐 <strong>Encrypted Export Mode Active:</strong> All dataset, report, and model downloads are wrapped as <code>.enc</code> payloads.</div>',
-            unsafe_allow_html=True,
-        )
-        enc_c1, enc_c2 = st.columns([2.2, 1.0])
-        with enc_c1:
-            passphrase = st.text_input(
-                "Optional encryption passphrase (leave blank to use a session key)",
-                type="password",
-            )
-        if not passphrase:
-            from cryptography.fernet import Fernet
+    def prep(raw: bytes, fname: str) -> tuple[bytes, str]:
+        """Optionally encrypt export bytes with active passphrase or session key."""
+        return (tool.security.encrypt_bytes(raw, passphrase=passphrase or None, key=tool.security.key)[0], f"{fname}.enc") if encrypt_on else (raw, fname)
 
-            if "export_fernet_key" not in st.session_state:
-                st.session_state.export_fernet_key = Fernet.generate_key()
-            with enc_c2:
-                st.write("")
-                st.write("")
-                if st.button("🔄 Rotate Session Key", **STRETCH):
-                    st.session_state.export_fernet_key = Fernet.generate_key()
-                    st.toast("Generated a fresh export key.", icon="🔑")
-            session_key = st.session_state.export_fernet_key
-            st.download_button(
-                "🔑 Download Shared Decryption Key (flowsight_export.key)",
-                data=session_key,
-                file_name="flowsight_export.key",
-                mime="application/octet-stream",
-            )
-
-    def prepare_payload(raw_bytes: bytes, base_filename: str) -> tuple[bytes, str]:
-        if not encrypt_enabled:
-            return raw_bytes, base_filename
-        enc_bytes, _ = tool.security.encrypt_bytes(
-            raw_bytes,
-            passphrase=passphrase or None,
-            key=session_key,
-        )
-        return enc_bytes, f"{base_filename}.enc"
-
-    ex1, ex2, ex3 = st.columns(3)
-
-    with ex1:
-        st.markdown("#### 📄 Cleaned Dataset")
-        csv_bytes, csv_name = prepare_payload(
-            df.to_csv(index=False).encode("utf-8"),
-            "flowsight_cleaned.csv",
-        )
-        st.download_button(
-            "⬇️ Download CSV",
-            data=csv_bytes,
-            file_name=csv_name,
-            mime="application/octet-stream" if encrypt_enabled else "text/csv",
-            **STRETCH,
-        )
-
+    e1, e2, e3 = st.columns(3)
+    with e1:
+        st.markdown("#### 📄 Dataset")
+        b, n = prep(df.to_csv(index=False).encode("utf-8"), "flowsight_cleaned.csv")
+        st.download_button("⬇️ Download CSV", b, n, "application/octet-stream" if encrypt_on else "text/csv", **STRETCH)
         if HAS_OPENPYXL:
-            xlsx_raw = to_excel_bytes(df)
-            xlsx_bytes, xlsx_name = prepare_payload(xlsx_raw, "flowsight_cleaned.xlsx")
-            st.download_button(
-                "⬇️ Download Excel (.xlsx)",
-                data=xlsx_bytes,
-                file_name=xlsx_name,
-                mime=(
-                    "application/octet-stream"
-                    if encrypt_enabled
-                    else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                ),
-                **STRETCH,
-            )
-        else:
-            st.caption("Install `openpyxl` to enable `.xlsx` export.")
-
-    with ex2:
-        st.markdown("#### 📊 Analysis & Audit")
-        serializable_report = {
-            k: v
-            for k, v in report.items()
-            if k not in ("correlations", "target_category_breakdown")
-        }
-        if report.get("correlations") is not None:
-            serializable_report["correlations"] = report["correlations"].round(4).to_dict()
-        if st.session_state.cleaning_report:
-            serializable_report["cleaning_report"] = st.session_state.cleaning_report
-
-        rep_raw = json.dumps(serializable_report, indent=2, default=str).encode("utf-8")
-        rep_bytes, rep_name = prepare_payload(rep_raw, "flowsight_report.json")
-        st.download_button(
-            "⬇️ Download Analysis Report",
-            data=rep_bytes,
-            file_name=rep_name,
-            mime="application/octet-stream" if encrypt_enabled else "application/json",
-            **STRETCH,
-        )
-
-        audit_raw = json.dumps(tool.security.audit_log, indent=2).encode("utf-8")
-        st.download_button(
-            "⬇️ Download Audit Log (JSON)",
-            data=audit_raw,
-            file_name="flowsight_audit_log.json",
-            mime="application/json",
-            **STRETCH,
-        )
-
-    with ex3:
-        st.markdown("#### 🤖 Trained Model")
+            xb, xn = prep(tool.transfer.to_bytes(df, fmt="xlsx"), "flowsight_cleaned.xlsx")
+            st.download_button("⬇️ Download Excel (.xlsx)", xb, xn, "application/octet-stream", **STRETCH)
+    with e2:
+        st.markdown("#### 📊 Reports")
+        rep_json = json.dumps({k: v for k, v in report.items() if k not in ("correlations", "target_category_breakdown")}, indent=2, default=str).encode("utf-8")
+        rb, rn = prep(rep_json, "flowsight_report.json")
+        st.download_button("⬇️ Download JSON Report", rb, rn, "application/octet-stream" if encrypt_on else "application/json", **STRETCH)
+        html_str = tool.reporter.generate_html(df, report, quality_report=report["health"], pii_findings=st.session_state.pii_findings, model_result=st.session_state.model_result, dataset_name=st.session_state.dataset_name or "FlowSight")
+        hb, hn = prep(html_str.encode("utf-8"), "flowsight_report.html")
+        st.download_button("⬇️ Download HTML Report", hb, hn, "application/octet-stream" if encrypt_on else "text/html", **STRETCH)
+    with e3:
+        st.markdown("#### 🤖 Model & Audit")
         if tool.modeler.best_pipeline is not None and st.session_state.model_result is not None:
-            bundle = {
-                "pipeline": tool.modeler.best_pipeline,
-                "metadata": {
-                    k: v
-                    for k, v in st.session_state.model_result.items()
-                    if k != "evaluation"
-                },
-            }
-            mdl_raw = pickle.dumps(bundle)
-            mdl_bytes, mdl_name = prepare_payload(mdl_raw, "flowsight_model.pkl")
-            st.download_button(
-                "⬇️ Download Model (.pkl)",
-                data=mdl_bytes,
-                file_name=mdl_name,
-                mime="application/octet-stream",
-                **STRETCH,
-            )
+            mb, mn = prep(pickle.dumps({"pipeline": tool.modeler.best_pipeline, "metadata": {k: v for k, v in st.session_state.model_result.items() if k != "evaluation"}}), "flowsight_model.pkl")
+            st.download_button("⬇️ Download Model (.pkl)", mb, mn, "application/octet-stream", **STRETCH)
+        st.download_button("⬇️ Audit Log (JSON)", json.dumps(tool.security.audit_log, indent=2).encode("utf-8"), "flowsight_audit.json", "application/json", **STRETCH)
+    with st.expander("🌐 Preview Standalone HTML Report", expanded=False):
+        if hasattr(st, "iframe"):
+            st.iframe(html_str, height=480)
         else:
-            st.info("Train a model in the **AutoML Studio** tab to export it here.")
+            components.html(html_str, height=480, scrolling=True)
 
+
+def main() -> None:
+    """Main Streamlit entry point for FlowSight."""
+    st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+    init_state()
+    cfg = render_sidebar()
+    df: pd.DataFrame | None = st.session_state.df
+    tool: AutoDataTool = st.session_state.tool
+    if df is None:
+        render_landing()
+        return
+    report = st.session_state.report or tool.analyzer.analyze(df)
+    pii = st.session_state.pii_findings or {}
+    render_active_header(df, report, pii)
+    t_clean, t_analyze, t_model, t_export = st.tabs(["🧹 Clean", "📊 Analyze", "🤖 Model", "💾 Export"])
+    with t_clean:
+        render_clean_tab(df, tool, report, pii, cfg)
+    with t_analyze:
+        render_analyze_tab(df, tool, report)
+    with t_model:
+        render_model_tab(df, tool)
+    with t_export:
+        render_export_tab(df, tool, report)
     st.divider()
-    with st.expander("🔓 Decrypt an Encrypted FlowSight File (.enc)", expanded=False):
-        dec_c1, dec_c2 = st.columns(2)
-        with dec_c1:
-            enc_upload = st.file_uploader("Upload `.enc` file", key="decrypt_enc_file")
-        with dec_c2:
-            dec_pass = st.text_input("Passphrase (if encrypted with passphrase)", type="password", key="decrypt_pass")
-            key_upload = st.file_uploader("Or upload `.key` file", key="decrypt_key_file")
-
-        if enc_upload is not None and (dec_pass or key_upload is not None):
-            try:
-                key_bytes = key_upload.getvalue().strip() if key_upload is not None else None
-                plain_bytes = tool.security.decrypt_bytes(
-                    enc_upload.getvalue(),
-                    passphrase=dec_pass or None,
-                    key=key_bytes,
-                )
-                out_name = enc_upload.name[:-4] if enc_upload.name.endswith(".enc") else f"{enc_upload.name}.decrypted"
-                st.success(f"Decrypted `{enc_upload.name}` ({len(plain_bytes):,} bytes).")
-                st.download_button("⬇️ Download Decrypted File", data=plain_bytes, file_name=out_name)
-            except Exception as exc:
-                st.error(f"Decryption failed: {exc}")
-
-    with st.expander("📜 Full Session Audit Trail", expanded=False):
-        if tool.security.audit_log:
-            audit_df = pd.DataFrame(tool.security.audit_log)
-            audit_query = st.text_input("Filter audit events", placeholder="e.g. pii_mask, model_train", key="audit_filter")
-            if audit_query.strip():
-                mask = audit_df.astype(str).apply(
-                    lambda c: c.str.contains(audit_query.strip(), case=False, na=False, regex=False)
-                ).any(axis=1)
-                audit_df = audit_df[mask]
-            st.dataframe(audit_df, **STRETCH, hide_index=True)
+    st.caption("🌊 FlowSight · All processing happens strictly in-memory. Uploaded files are never written to disk.")
 
 
-# ---------------------------------------------------------------------------
-# Footer
-# ---------------------------------------------------------------------------
-
-st.divider()
-st.caption("🌊 FlowSight · All processing happens strictly in-memory. Uploaded files are never written to disk.")
+if __name__ == "__main__":
+    main()

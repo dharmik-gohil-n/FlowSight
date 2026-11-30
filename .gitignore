@@ -11,16 +11,19 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+.pytest_cache/
 
-# Streamlit secrets & local config overrides
+# Security & secrets (NEVER commit)
 .streamlit/secrets.toml
-
-# Encryption keys & exported local artifacts
+secret.key
 *.key
 *.enc
+audit_log.txt
+.env
+
+# Exported local artifacts
 *.pkl
 *.joblib
-.env
 
 # OS / IDE files
 .DS_Store
