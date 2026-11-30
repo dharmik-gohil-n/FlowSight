@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from autodata import FlowSightEngine, generate_sample_dataset
+from autodata import AutoDataTool, generate_sample_dataset
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +264,7 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 def init_state() -> None:
     defaults: dict[str, Any] = {
-        "tool": FlowSightEngine(),
+        "tool": AutoDataTool(),
         "raw_df": None,
         "df": None,
         "dataset_name": None,
@@ -282,7 +282,7 @@ def init_state() -> None:
 
 
 def set_active_dataset(df: pd.DataFrame, name: str, signature: Any) -> None:
-    tool = FlowSightEngine()
+    tool = AutoDataTool()
     st.session_state.tool = tool
     st.session_state.raw_df = df.copy()
     st.session_state.df = df.copy()
@@ -310,7 +310,7 @@ def clear_active_dataset() -> None:
         "batch_predictions",
     ):
         st.session_state[key] = None
-    st.session_state.tool = FlowSightEngine()
+    st.session_state.tool = AutoDataTool()
 
 
 def handle_uploaded_file(uploaded_file: Any) -> None:
@@ -329,7 +329,7 @@ def handle_uploaded_file(uploaded_file: Any) -> None:
 
 def run_cleaning_pipeline(
     df: pd.DataFrame,
-    tool: FlowSightEngine,
+    tool: AutoDataTool,
     *,
     anonymize: bool,
     mask_strategy: str,
@@ -551,7 +551,7 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 
 df: pd.DataFrame | None = st.session_state.df
-tool: FlowSightEngine = st.session_state.tool
+tool: AutoDataTool = st.session_state.tool
 
 if df is None:
     st.markdown(

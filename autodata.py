@@ -83,9 +83,20 @@ class SecurityManager:
         "address": ("street", "home_address", "mailing_address", "zip_code", "postal"),
     }
 
-    def __init__(self) -> None:
+    def __init__(self, key: bytes | str | None = None) -> None:
         self.audit_log: list[dict[str, Any]] = []
         self._salt = secrets.token_hex(8)
+        self._default_passphrase: str | None = None
+        if key is None:
+            self.key: bytes = Fernet.generate_key()
+        else:
+            raw_key = key.encode("utf-8") if isinstance(key, str) else key
+            try:
+                Fernet(raw_key)
+                self.key = raw_key
+            except Exception:
+                self._default_passphrase = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+                self.key = Fernet.generate_key()
         self.log_event("session_init", "Initialized SecurityManager in-memory")
 
     def log_event(self, action: str, details: str) -> None:
@@ -256,16 +267,19 @@ class SecurityManager:
         """
         Encrypt raw bytes using Fernet.
         If passphrase is provided, returns (b'FSENC1' + salt + token, None).
-        Otherwise uses the provided key or generates a random Fernet key and returns (token, key_bytes).
+        Otherwise uses the provided key or session key and returns (token, key_bytes).
         """
-        if passphrase:
+        effective_passphrase = passphrase if passphrase is not None else (
+            self._default_passphrase if key is None else None
+        )
+        if effective_passphrase:
             salt = os.urandom(16)
-            derived = self._derive_fernet_key(passphrase, salt)
+            derived = self._derive_fernet_key(effective_passphrase, salt)
             token = Fernet(derived).encrypt(data)
             self.log_event("encrypt_export", "Encrypted export with user passphrase (PBKDF2-HMAC)")
             return b"FSENC1" + salt + token, None
 
-        active_key = key or Fernet.generate_key()
+        active_key = key or self.key or Fernet.generate_key()
         token = Fernet(active_key).encrypt(data)
         self.log_event("encrypt_export", "Encrypted export with Fernet key")
         return token, active_key
@@ -278,15 +292,17 @@ class SecurityManager:
     ) -> bytes:
         """Decrypt bytes produced by encrypt_bytes."""
         if payload.startswith((b"FSENC1", b"ADENC1")):
-            if not passphrase:
+            effective_passphrase = passphrase or self._default_passphrase
+            if not effective_passphrase:
                 raise ValueError("Passphrase required to decrypt this payload.")
             salt = payload[6:22]
             token = payload[22:]
-            derived = self._derive_fernet_key(passphrase, salt)
+            derived = self._derive_fernet_key(effective_passphrase, salt)
             return Fernet(derived).decrypt(token)
-        if not key:
+        active_key = key or self.key
+        if not active_key:
             raise ValueError("Fernet key required to decrypt this payload.")
-        return Fernet(key).decrypt(payload)
+        return Fernet(active_key).decrypt(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -1307,23 +1323,42 @@ class AutoModeler:
         return out
 
 
+ModelBuilder = AutoModeler
+
+
 # ---------------------------------------------------------------------------
-# Unified Facade & Sample Dataset Generator
+# 4. DATA TRANSFER — Secure In-Memory & File I/O
 # ---------------------------------------------------------------------------
 
-class AutoDataTool:
-    """Unified orchestrator combining security, cleaning, analysis, and AutoML."""
+class DataTransfer:
+    """Handles CSV, Excel, JSON, and encrypted (.enc) dataset loading and export."""
 
-    def __init__(self) -> None:
-        self.security = SecurityManager()
-        self.cleaner = DataCleaner(security=self.security)
-        self.analyzer = DataAnalyzer(security=self.security)
-        self.modeler = AutoModeler(security=self.security)
+    def __init__(self, security: SecurityManager | None = None) -> None:
+        self.security = security or SecurityManager()
 
-    def load_file(self, uploaded_file: Any, filename: str) -> pd.DataFrame:
-        """Load CSV, Excel, or JSON safely with encoding and format fallbacks."""
-        lower = filename.lower()
-        raw_bytes = uploaded_file.getvalue() if hasattr(uploaded_file, "getvalue") else uploaded_file.read()
+    def load(
+        self,
+        source: str | os.PathLike[str] | Any,
+        filename: str | None = None,
+        passphrase: str | None = None,
+        key: bytes | None = None,
+    ) -> pd.DataFrame:
+        """Load a DataFrame from a file path or file-like object (supports .enc)."""
+        if isinstance(source, (str, os.PathLike)):
+            path_str = os.fspath(source)
+            inferred_name = filename or os.path.basename(path_str)
+            with open(path_str, "rb") as fh:
+                raw_bytes = fh.read()
+        else:
+            inferred_name = filename or getattr(source, "name", "uploaded.csv")
+            raw_bytes = source.getvalue() if hasattr(source, "getvalue") else source.read()
+
+        lower = inferred_name.lower()
+        if lower.endswith(".enc"):
+            raw_bytes = self.security.decrypt_bytes(raw_bytes, passphrase=passphrase, key=key)
+            inferred_name = inferred_name[:-4]
+            lower = inferred_name.lower()
+
         bio = io.BytesIO(raw_bytes)
 
         if lower.endswith(".csv"):
@@ -1331,18 +1366,18 @@ class AutoDataTool:
                 try:
                     bio.seek(0)
                     df = pd.read_csv(bio, encoding=encoding)
-                    self.security.log_event("file_load", f"Loaded CSV '{filename}' ({len(df)} rows)")
+                    self.security.log_event("file_load", f"Loaded CSV '{inferred_name}' ({len(df)} rows)")
                     return df
                 except UnicodeDecodeError:
                     continue
             bio.seek(0)
             df = pd.read_csv(bio, sep=None, engine="python", encoding="latin-1")
-            self.security.log_event("file_load", f"Loaded CSV '{filename}' with fallback parser")
+            self.security.log_event("file_load", f"Loaded CSV '{inferred_name}' with fallback parser")
             return df
 
         if lower.endswith((".xlsx", ".xls")):
             df = pd.read_excel(bio)
-            self.security.log_event("file_load", f"Loaded Excel '{filename}' ({len(df)} rows)")
+            self.security.log_event("file_load", f"Loaded Excel '{inferred_name}' ({len(df)} rows)")
             return df
 
         if lower.endswith(".json"):
@@ -1352,13 +1387,236 @@ class AutoDataTool:
             except ValueError:
                 bio.seek(0)
                 df = pd.read_json(bio, lines=True)
-            self.security.log_event("file_load", f"Loaded JSON '{filename}' ({len(df)} rows)")
+            self.security.log_event("file_load", f"Loaded JSON '{inferred_name}' ({len(df)} rows)")
             return df
 
-        raise ValueError(f"Unsupported file type: {filename}")
+        raise ValueError(f"Unsupported file type: {inferred_name}")
+
+    def to_bytes(
+        self,
+        df: pd.DataFrame,
+        fmt: str = "csv",
+        encrypt: bool = False,
+        passphrase: str | None = None,
+        key: bytes | None = None,
+    ) -> bytes:
+        """Serialize a DataFrame to CSV, Excel, or JSON bytes, with optional encryption."""
+        fmt_clean = fmt.lower().lstrip(".")
+        if fmt_clean == "csv":
+            raw = df.to_csv(index=False).encode("utf-8")
+        elif fmt_clean in ("xlsx", "xls"):
+            buf = io.BytesIO()
+            with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+                df.to_excel(writer, index=False, sheet_name="FlowSight_Data")
+            raw = buf.getvalue()
+        elif fmt_clean == "json":
+            raw = df.to_json(orient="records", indent=2, date_format="iso").encode("utf-8")
+        else:
+            raise ValueError(f"Unsupported export format: {fmt}")
+
+        if encrypt:
+            enc_bytes, _ = self.security.encrypt_bytes(raw, passphrase=passphrase, key=key)
+            return enc_bytes
+        return raw
+
+    def export(
+        self,
+        df: pd.DataFrame,
+        destination: str | os.PathLike[str],
+        encrypt: bool = False,
+        passphrase: str | None = None,
+        key: bytes | None = None,
+    ) -> str:
+        """Export a DataFrame to CSV, Excel, or JSON on disk (appends .enc when encrypted)."""
+        dest_str = os.fspath(destination)
+        base_name = dest_str[:-4] if dest_str.lower().endswith(".enc") else dest_str
+        ext = os.path.splitext(base_name)[1].lower() or ".csv"
+        payload = self.to_bytes(
+            df,
+            fmt=ext,
+            encrypt=encrypt,
+            passphrase=passphrase,
+            key=key,
+        )
+        out_path = dest_str if (not encrypt or dest_str.lower().endswith(".enc")) else f"{dest_str}.enc"
+        parent = os.path.dirname(out_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(out_path, "wb") as fh:
+            fh.write(payload)
+        self.security.log_event(
+            "file_export",
+            f"Exported {len(df)} rows to '{out_path}' (encrypted={encrypt})",
+        )
+        return out_path
 
 
-FlowSightEngine = AutoDataTool
+# ============================================================
+# 6. MAIN ORCHESTRATOR — One-Line Pipeline
+# ============================================================
+
+class FlowSightEngine:
+    """
+    FlowSight — All-in-one automated data pipeline.
+
+    Example:
+        engine = FlowSightEngine()
+        engine.load('data.csv')
+        engine.clean()
+        engine.analyze(target='price')
+        engine.model(target='price')
+        engine.export('clean_data.csv', encrypt=True)
+    """
+
+    def __init__(self, key: bytes | str | None = None) -> None:
+        self.security = SecurityManager(key=key)
+        self.cleaner = DataCleaner(security=self.security)
+        self.analyzer = DataAnalyzer(security=self.security)
+        self.transfer = DataTransfer(security=self.security)
+        self.modeler = ModelBuilder(security=self.security)
+        self.df: pd.DataFrame | None = None
+        self.report: dict[str, Any] | None = None
+        self.model_result: dict[str, Any] | None = None
+        self.pii_findings: dict[str, dict[str, Any]] | None = None
+        self.last_export_path: str | None = None
+
+    def load_file(self, uploaded_file: Any, filename: str) -> pd.DataFrame:
+        """Load CSV, Excel, or JSON from an uploaded file object and return the DataFrame."""
+        df = self.transfer.load(uploaded_file, filename=filename)
+        self.df = df
+        self.report = None
+        self.model_result = None
+        self.pii_findings = self.security.detect_pii(df)
+        return df
+
+    def load(
+        self,
+        source: str | os.PathLike[str] | pd.DataFrame | Any,
+        filename: str | None = None,
+        passphrase: str | None = None,
+        key: bytes | None = None,
+    ) -> FlowSightEngine:
+        """Load a dataset from a path, file-like object, or DataFrame into the pipeline."""
+        if isinstance(source, pd.DataFrame):
+            self.df = source.copy()
+            self.security.log_event("file_load", f"Loaded in-memory DataFrame ({len(self.df)} rows)")
+        else:
+            self.df = self.transfer.load(
+                source,
+                filename=filename,
+                passphrase=passphrase,
+                key=key,
+            )
+        self.report = None
+        self.model_result = None
+        self.pii_findings = self.security.detect_pii(self.df)
+        return self
+
+    def clean(
+        self,
+        anonymize: bool = True,
+        mask_strategy: str = "partial",
+        columns: list[str] | None = None,
+        **cleaner_kwargs: Any,
+    ) -> FlowSightEngine:
+        """Clean the active dataset and optionally mask detected PII columns."""
+        if self.df is None:
+            raise ValueError("No dataset loaded. Call load() first.")
+
+        cleaned = self.cleaner.clean(self.df, **cleaner_kwargs)
+        detected = self.security.detect_pii(cleaned)
+        if anonymize and detected:
+            target_cols = [c for c in (columns or list(detected.keys())) if c in detected]
+            if target_cols:
+                cleaned = self.security.mask_pii(
+                    cleaned,
+                    pii_report=detected,
+                    strategy=mask_strategy,
+                    columns=target_cols,
+                )
+                detected = {k: v for k, v in detected.items() if k not in target_cols}
+
+        self.df = cleaned
+        self.pii_findings = detected
+        return self
+
+    def analyze(self, target: str | None = None) -> FlowSightEngine:
+        """Profile the active dataset and populate self.report."""
+        if self.df is None:
+            raise ValueError("No dataset loaded. Call load() first.")
+        self.report = self.analyzer.analyze(self.df, target=target)
+        return self
+
+    def model(
+        self,
+        target: str,
+        test_size: float = 0.2,
+        exclude_cols: list[str] | None = None,
+        cv_folds: int = 5,
+        random_state: int = 42,
+    ) -> FlowSightEngine:
+        """Train and benchmark AutoML pipelines on the active dataset."""
+        if self.df is None:
+            raise ValueError("No dataset loaded. Call load() first.")
+        self.model_result = self.modeler.build(
+            self.df,
+            target=target,
+            test_size=test_size,
+            exclude_cols=exclude_cols,
+            cv_folds=cv_folds,
+            random_state=random_state,
+        )
+        return self
+
+    def export(
+        self,
+        destination: str | os.PathLike[str],
+        encrypt: bool = False,
+        passphrase: str | None = None,
+        key: bytes | None = None,
+    ) -> FlowSightEngine:
+        """Export the active dataset to disk, optionally encrypted."""
+        if self.df is None:
+            raise ValueError("No dataset loaded. Call load() first.")
+        self.last_export_path = self.transfer.export(
+            self.df,
+            destination=destination,
+            encrypt=encrypt,
+            passphrase=passphrase,
+            key=key,
+        )
+        return self
+
+    def full_pipeline(
+        self,
+        source: str | os.PathLike[str] | pd.DataFrame | Any,
+        target: str | None = None,
+        export_path: str | os.PathLike[str] | None = None,
+        encrypt: bool = False,
+        anonymize: bool = True,
+        mask_strategy: str = "partial",
+        **cleaner_kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run load -> clean -> analyze -> optional model -> optional export in one call."""
+        self.load(source)
+        self.clean(anonymize=anonymize, mask_strategy=mask_strategy, **cleaner_kwargs)
+        self.analyze(target=target)
+        if target:
+            self.model(target=target)
+        if export_path:
+            self.export(export_path, encrypt=encrypt)
+        return {
+            "df": self.df,
+            "report": self.report,
+            "cleaning_report": self.cleaner.cleaning_report,
+            "pii_findings": self.pii_findings,
+            "model_result": self.model_result,
+            "export_path": self.last_export_path,
+            "audit_log": self.security.audit_log,
+        }
+
+
+AutoDataTool = FlowSightEngine
 
 
 def generate_sample_dataset(kind: str = "ecommerce_messy") -> pd.DataFrame:

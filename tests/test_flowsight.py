@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -168,6 +169,44 @@ class TestStreamlitAppSmoke(unittest.TestCase):
         self.assertFalse(at.exception, f"Auto-Clean raised: {at.exception}")
         self.assertIsNotNone(at.session_state["cleaning_report"])
         self.assertEqual(at.session_state["pii_findings"], {})
+
+
+class TestFlowSightPipeline(unittest.TestCase):
+    def test_step_by_step_and_one_line_pipeline(self) -> None:
+        raw = generate_sample_dataset("ecommerce_messy")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_csv = os.path.join(tmpdir, "raw_orders.csv")
+            out_csv = os.path.join(tmpdir, "clean_orders.csv")
+            raw.to_csv(src_csv, index=False)
+
+            engine = FlowSightEngine(key="pipeline-passphrase")
+            engine.load(src_csv)
+            engine.clean()
+            engine.analyze(target="order_total")
+            engine.model(target="order_total", cv_folds=3)
+            engine.export(out_csv, encrypt=True)
+
+            self.assertIsNotNone(engine.df)
+            self.assertIsNotNone(engine.report)
+            self.assertIsNotNone(engine.model_result)
+            self.assertTrue(os.path.exists(f"{out_csv}.enc"))
+            self.assertEqual(engine.pii_findings, {})
+
+            # Decrypt and re-load the exported .csv.enc file
+            reloaded = engine.transfer.load(f"{out_csv}.enc")
+            self.assertEqual(len(reloaded), len(engine.df))
+
+            # Verify one-line full_pipeline
+            engine2 = FlowSightEngine()
+            summary = engine2.full_pipeline(
+                src_csv,
+                target="converted",
+                export_path=os.path.join(tmpdir, "full_out.csv"),
+                encrypt=True,
+            )
+            self.assertTrue(os.path.exists(summary["export_path"]))
+            self.assertEqual(summary["model_result"]["task"], "classification")
+            self.assertGreater(len(summary["audit_log"]), 0)
 
 
 if __name__ == "__main__":
